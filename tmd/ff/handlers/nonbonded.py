@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import base64
+import os
 import pickle
 import subprocess
 import warnings
@@ -180,7 +181,7 @@ def oe_generate_conformations(oemol, sample_hydrogens=True):
 
     # Generate additional conformers using RDKit ETKDGv3
     rd_mol_etkdg = Chem.AddHs(Chem.MolFromMolBlock(sdf_string, removeHs=False), addCoords=True)
-    generate_conformations_etkdg(rd_mol_etkdg)  # Uses default: n_confs=800, rms_threshold=0.5
+    generate_conformations_etkdg(rd_mol_etkdg)
 
     # Add ETKDGv3 conformers to the original
     for conf in rd_mol_etkdg.GetConformers():
@@ -257,21 +258,72 @@ def oe_assign_charges(mol, charge_model: str = AM1BCCELF10) -> NDArray:
     return inlined_constant * partial_charges[inv_permutation]
 
 
-def generate_conformations_etkdg(mol: Chem.Mol, n_confs: int = 800, rms_threshold: float = 1.0, max_iters: int = 100):
+def drop_undefinable_chiral_tags(mol: Chem.Mol) -> list[int]:
+    """Clear chiral tags from atoms that cannot be stereocenters.
+
+    Molecules perceived from 3D coordinates pick up chiral tags on atoms that are
+    not stereogenic. Bicyclo[1.1.1]pentane bridgeheads are the common case here:
+    the three CH2 bridges are equivalent, so the bridgehead has no handedness, but
+    a tag gets stamped on it anyway. ETKDG defaults to enforceChirality=True and
+    then spends its entire iteration budget failing to satisfy a constraint that
+    has no solution -- roughly 8 seconds per attempted conformer, returning none.
+
+    The tags are self-perpetuating: canonical ranking includes chirality by
+    default, so a bogus tag makes symmetry-equivalent neighbours look distinct and
+    RDKit's own stereo perception (AssignStereochemistry(cleanIt=True) and
+    FindPotentialStereo alike) keeps treating the atom as stereogenic. Ranking
+    with includeChirality=False breaks that cycle: any atom with two neighbours of
+    equal rank cannot be a stereocenter, whatever tag it carries.
+
+    Returns the indices whose tags were cleared. Genuine stereocenters are kept.
+    """
+    ranks = list(Chem.CanonicalRankAtoms(mol, breakTies=False, includeChirality=False))
+    dropped = []
+    for atom in mol.GetAtoms():
+        if atom.GetChiralTag() == Chem.ChiralType.CHI_UNSPECIFIED:
+            continue
+        neighbour_ranks = [ranks[n.GetIdx()] for n in atom.GetNeighbors()]
+        if len(set(neighbour_ranks)) < len(neighbour_ranks):
+            atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+            dropped.append(atom.GetIdx())
+    return dropped
+
+
+# RDKit resolves numThreads=0 as "every core", which is actively harmful inside a
+# process pool: N workers each start an N-thread pool, so thread count grows as
+# N**2. A 96-worker pool on a 96-vCPU host produced ~25k threads and a load average
+# of 8600, with the real work getting ~1.3% of a core per thread. Callers that
+# parameterize molecules in parallel should set TMD_CONFORMER_NUM_THREADS=1.
+CONFORMER_NUM_THREADS = int(os.environ.get("TMD_CONFORMER_NUM_THREADS", "0"))
+
+
+def generate_conformations_etkdg(
+    mol: Chem.Mol,
+    n_confs: int = 200,
+    rms_threshold: float = 1.0,
+    max_iters: int = 100,
+    num_threads: int | None = None,
+):
     """
     Generate conformations using RDKit ETKDGv3 with MMFF94s minimization.
 
-    This uses multiple random seeds for better conformational diversity,
-    combined with MMFF94s force field minimization (similar to Omega).
+    ETKDGv3 randomizes each conformer independently, so a single call with a fixed
+    seed already spans the accessible conformational space; there is nothing to be
+    gained from repeating it under several random seeds.
 
     Parameters
     ----------
     mol: Chem.Mol
         RDKit molecule (modified in place)
     n_confs: int
-        Maximum number of conformers to generate (default 800)
+        Maximum number of conformers to generate (default 200)
     rms_threshold: float
-        RMSD threshold for conformer pruning (default 0.5 Angstrom)
+        RMSD threshold for conformer pruning, in Angstrom (default 1.0)
+    max_iters: int
+        Maximum MMFF94s minimization iterations per conformer (default 100)
+    num_threads: int | None
+        Threads for embedding and minimization; 0 means every core. Defaults to
+        CONFORMER_NUM_THREADS, which reads TMD_CONFORMER_NUM_THREADS.
 
     Returns
     -------
@@ -287,19 +339,26 @@ def generate_conformations_etkdg(mol: Chem.Mol, n_confs: int = 800, rms_threshol
 
     mol.RemoveAllConformers()
 
-    # Generate ETKDGv3 conformers with multiple random seeds for diversity
-    confs_per_seed = n_confs // 4
-    for seed in [42, 1234, 5678, 9999]:
-        mol_copy = Chem.Mol(mol)
-        params = AllChem.ETKDGv3()
-        params.randomSeed = seed
-        params.numThreads = 0
-        params.pruneRmsThresh = rms_threshold
-        AllChem.EmbedMultipleConfs(mol_copy, numConfs=confs_per_seed, params=params)
+    if num_threads is None:
+        num_threads = CONFORMER_NUM_THREADS
+
+    # A previous four-seed loop rebound mol_copy on every iteration, so only the
+    # last seed reached the MMFF step and three quarters of the embedding work was
+    # discarded. Seed 9999 and n_confs=200 reproduce the ensemble that loop
+    # actually yielded, at a quarter of the cost.
+    mol_copy = Chem.Mol(mol)
+    drop_undefinable_chiral_tags(mol_copy)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = 9999
+    params.numThreads = num_threads
+    params.pruneRmsThresh = rms_threshold
+    AllChem.EmbedMultipleConfs(mol_copy, numConfs=n_confs, params=params)
 
     # Minimize with MMFF94s (like Omega does)
     try:
-        AllChem.MMFFOptimizeMoleculeConfs(mol_copy, mmffVariant="MMFF94s", maxIters=max_iters, numThreads=0)
+        AllChem.MMFFOptimizeMoleculeConfs(
+            mol_copy, mmffVariant="MMFF94s", maxIters=max_iters, numThreads=num_threads
+        )
     except Exception:
         pass
 
