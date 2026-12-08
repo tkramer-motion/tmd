@@ -31,6 +31,7 @@
 #include "constrained_langevin_integrator.hpp"
 #include "constraint_groups.hpp"
 #include "context.hpp"
+#include "dlpack_potential.hpp"
 #include "exceptions.hpp"
 #include "exchange.hpp"
 #include "fanout_summed_potential.hpp"
@@ -3047,6 +3048,96 @@ void declare_centroid_restraint(py::module &m, const char *typestr) {
            py::arg("b0"));
 }
 
+static void dlpack_capsule_destructor(PyObject *capsule) {
+  if (PyCapsule_IsValid(capsule, "dltensor")) {
+    auto *managed = static_cast<DLManagedTensor *>(
+        PyCapsule_GetPointer(capsule, "dltensor"));
+    if (managed != nullptr && managed->deleter != nullptr) {
+      managed->deleter(managed);
+    }
+  }
+}
+
+static py::object wrap_dlpack_tensor(DLManagedTensor *managed) {
+  if (managed == nullptr) {
+    return py::none();
+  }
+  PyObject *cap = PyCapsule_New(managed, "dltensor", dlpack_capsule_destructor);
+  if (cap == nullptr) {
+    if (managed->deleter != nullptr) {
+      managed->deleter(managed);
+    }
+    throw py::error_already_set();
+  }
+  return py::reinterpret_steal<py::object>(cap);
+}
+
+template <typename RealType>
+void declare_dlpack_potential(py::module &m, const char *typestr) {
+
+  using Class = DLPackPotential<RealType>;
+  std::string pyclass_name = std::string("DLPackPotential_") + typestr;
+  py::class_<Class, std::shared_ptr<Class>, Potential<RealType>>(
+      m, pyclass_name.c_str(), py::buffer_protocol(), py::dynamic_attr())
+      .def(py::init([](const int num_systems, const int num_atoms,
+                       const py::array_t<int, py::array::c_style> &atom_idxs,
+                       py::object callback) {
+             if (atom_idxs.ndim() != 1) {
+               throw std::runtime_error(
+                   "DLPackPotential: atom_idxs must be a 1D array");
+             }
+             if (!PyCallable_Check(callback.ptr())) {
+               throw std::runtime_error(
+                   "DLPackPotential: callback must be callable");
+             }
+             std::vector<int> vec_atom_idxs = py_array_to_vector(atom_idxs);
+
+             // Release Python callback safely under the GIL even if C++
+             // shared_ptr destructs during interpreter teardown.
+             auto cb_holder = std::shared_ptr<py::object>(
+                 new py::object(std::move(callback)), [](py::object *ptr) {
+                   if (Py_IsInitialized()) {
+                     py::gil_scoped_acquire gil;
+                     delete ptr;
+                   }
+                 });
+
+             DLPackCallback cpp_cb =
+                 [cb_holder](DLManagedTensor *x, DLManagedTensor *p,
+                             DLManagedTensor *box, DLManagedTensor *du_dx,
+                             DLManagedTensor *du_dp, DLManagedTensor *u,
+                             std::uintptr_t stream_ptr) {
+                   py::gil_scoped_acquire gil;
+                   py::object x_cap = wrap_dlpack_tensor(x);
+                   py::object p_cap = wrap_dlpack_tensor(p);
+                   py::object box_cap = wrap_dlpack_tensor(box);
+                   py::object du_dx_cap = wrap_dlpack_tensor(du_dx);
+                   py::object du_dp_cap = wrap_dlpack_tensor(du_dp);
+                   py::object u_cap = wrap_dlpack_tensor(u);
+                   (*cb_holder)(x_cap, p_cap, box_cap, du_dx_cap, du_dp_cap,
+                                u_cap, stream_ptr);
+                 };
+
+             return new DLPackPotential<RealType>(num_systems, num_atoms,
+                                                  vec_atom_idxs,
+                                                  std::move(cpp_cb));
+           }),
+           py::arg("num_systems"), py::arg("num_atoms"), py::arg("atom_idxs"),
+           py::arg("callback"))
+      .def("num_atoms", &Class::num_atoms)
+      .def("get_atom_idxs",
+           [](const Class &pot) -> py::array_t<int, py::array::c_style> {
+             std::vector<int> idxs = pot.get_atom_idxs();
+             py::array_t<int, py::array::c_style> out(
+                 {static_cast<py::ssize_t>(idxs.size())});
+             if (!idxs.empty()) {
+               std::memcpy(out.mutable_data(), idxs.data(),
+                           idxs.size() * sizeof(int));
+             }
+             return out;
+           });
+}
+
 template <typename RealType>
 void declare_periodic_torsion(py::module &m, const char *typestr) {
 
@@ -4065,6 +4156,9 @@ PYBIND11_MODULE(custom_ops, m) {
 
   declare_centroid_restraint<double>(m, "f64");
   declare_centroid_restraint<float>(m, "f32");
+
+  declare_dlpack_potential<double>(m, "f64");
+  declare_dlpack_potential<float>(m, "f32");
 
   declare_harmonic_bond<double>(m, "f64");
   declare_harmonic_bond<float>(m, "f32");

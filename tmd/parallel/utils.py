@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ctypes
 import os
 from collections import defaultdict
-from subprocess import check_output
+from subprocess import CalledProcessError, check_output
 
 
 def get_visible_gpus(num_workers: int) -> list[int]:
@@ -24,13 +25,28 @@ def get_visible_gpus(num_workers: int) -> list[int]:
     return list(range(num_workers))
 
 
+def _get_gpu_count_libcuda() -> int:
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        if lib.cuInit(0) != 0:
+            return 0
+        count = ctypes.c_int(0)
+        if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            return 0
+        return int(count.value)
+    except OSError:
+        return 0
+
+
 def get_gpu_count() -> int:
     # Expected to return a line delimited summary of each GPU
     try:
         output = check_output(["nvidia-smi", "-L"])
-    except FileNotFoundError:
+        num_gpus = len([x for x in output.split(b"\n") if len(x)])
+    except (FileNotFoundError, CalledProcessError):
+        num_gpus = _get_gpu_count_libcuda()
+    if num_gpus == 0:
         return 0
-    num_gpus = len([x for x in output.split(b"\n") if len(x)])
     gpu_list = get_visible_gpus(num_gpus)
 
     return len(gpu_list)

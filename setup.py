@@ -121,6 +121,7 @@ setup(
         ],
         "viz": ["py3Dmol"],
         "mdtraj": ["mdtraj"],
+        "hyff": ["torch>=2.4"],
     },
     package_data={
         "tmd": [

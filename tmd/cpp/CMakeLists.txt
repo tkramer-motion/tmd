@@ -99,6 +99,7 @@ pybind11_add_module(${LIBRARY_NAME} MODULE NO_EXTRAS
   src/wrap_kernels.cpp
   src/mover.cu
   src/potential.cu
+  src/dlpack_potential.cu
   src/bound_potential.cu
   src/potential_executor.cu
   src/potential_utils.cpp
