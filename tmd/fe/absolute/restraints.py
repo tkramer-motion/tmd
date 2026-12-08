@@ -49,10 +49,9 @@ SOFTWARE.
 
 import itertools
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 
 import mdtraj
-import networkx as nx
 import numpy as np
 import numpy.typing as npt
 
@@ -62,6 +61,7 @@ import scipy
 from rdkit.Chem import Mol, PDBWriter
 
 from tmd.potentials.bonded import kahan_angle, signed_torsion_angle
+from tmd.potentials.jax_utils import delta_r
 
 _COLLINEAR_THRESHOLD = 0.9  # roughly 25 degrees
 
@@ -79,6 +79,7 @@ _DIHEDRAL_CHECK_CUTOFF = 150.0  # units of degrees
 _DIHEDRAL_CHECK_MAX_VAR = 300.0  # units of degrees^2
 
 _RMSF_CUTOFF = 0.1  # nm
+_LIGAND_DISTANCE_SD_CUTOFF = 0.03  # nm
 
 
 def _is_angle_linear(coords: npt.NDArray, idxs: Sequence[int]) -> bool:
@@ -93,14 +94,13 @@ def _is_angle_linear(coords: npt.NDArray, idxs: Sequence[int]) -> bool:
     Returns:
         True if the angle is linear, False otherwise.
     """
-    angles = []
-    for frame in coords:
-        # TBD: Handle PBCs correctly
-        angle = kahan_angle(*frame[idxs, :], 0.0, np.eye(3) * 100.0)  # type: ignore
-        angles.append(np.rad2deg(angle))
+    # TBD: Handle PBCs correctly
+    ci, cj, ck = (coords[:, i, :] for i in idxs)
+    angles = np.rad2deg(np.asarray(kahan_angle(ci, cj, ck, np.zeros(len(coords)), np.eye(3) * 100.0)))
 
     angle_avg_rad = np.deg2rad(scipy.stats.circmean(angles, low=-180.0, high=180.0))
-    angle_var_deg = scipy.stats.circvar(angles, low=-180.0, high=180.0)
+    # circvar is dimensionless in scipy >= 1.9; the limits are in degrees^2
+    angle_var_deg = scipy.stats.circstd(angles, low=-180.0, high=180.0) ** 2
 
     check_1 = _ANGLE_CHECK_FACTOR * angle_avg_rad**2
     check_2 = _ANGLE_CHECK_FACTOR * (angle_avg_rad - np.pi) ** 2
@@ -118,14 +118,12 @@ def _is_dihedral_trans(coords: npt.NDArray, idxs: Sequence[int]) -> bool:
     Returns:
         True if the dihedral is planar.
     """
-    dihedrals = []
-    for frame in coords:
-        # TBD: Handle PBCs correctly
-        dihedral = signed_torsion_angle(*frame[idxs, :], np.eye(3) * 100.0)  # type: ignore
-        dihedrals.append(np.rad2deg(dihedral))
+    # TBD: Handle PBCs correctly
+    ci, cj, ck, cl = (coords[:, i, :] for i in idxs)
+    dihedrals = np.rad2deg(np.asarray(signed_torsion_angle(ci, cj, ck, cl, np.eye(3) * 100.0)))
 
     dihedral_avg = scipy.stats.circmean(dihedrals, low=-180.0, high=180.0)
-    dihedral_var = scipy.stats.circvar(dihedrals, low=-180.0, high=180.0)
+    dihedral_var = scipy.stats.circstd(dihedrals, low=-180.0, high=180.0) ** 2
 
     return np.abs(dihedral_avg) > _DIHEDRAL_CHECK_CUTOFF or dihedral_var > _DIHEDRAL_CHECK_MAX_VAR
 
@@ -158,143 +156,135 @@ def _are_collinear(coords: npt.NDArray, idxs: Sequence[int]) -> bool:
     return False
 
 
-def select_ligand_atoms_baumann(mol: Mol, rmsf: list[float]) -> list[int]:
+def _ring_systems(mol: Mol) -> list[set[int]]:
+    """Heavy atoms of each set of rings joined by shared atoms."""
+    systems: list[set[int]] = []
+    for ring in mol.GetRingInfo().AtomRings():
+        ring_atoms = {i for i in ring if mol.GetAtomWithIdx(i).GetAtomicNum() > 1}
+        for system in [s for s in systems if s & ring_atoms]:
+            ring_atoms |= system
+            systems.remove(system)
+        systems.append(ring_atoms)
+    return systems
+
+
+def select_ligand_atoms(mol: Mol, xyz: npt.NDArray, rmsf: npt.NDArray) -> list[int]:
     """Select ligand atoms for Boresch restraints.
 
+    All three atoms come from one ring system, since substituents joined by
+    rotatable bonds can look rigid in a short equilibration. Ring systems are
+    ranked by their number of stable (low RMSF) atoms, then by size, with ties
+    going to the one nearest the ligand's center. The stable atoms of each ring
+    system are searched first, then all of its atoms. Ligands without rings use
+    all heavy atoms.
+
+    L1, the atom bonded to the receptor, is the candidate nearest the ligand's
+    center that forms a non-linear triangle with fixed mutual distances, which
+    minimizes how far restrained rotations move the rest of the ligand. L2 and
+    L3 span the largest such triangle, so the restrained frame tracks the whole
+    ring system rather than a single ring.
+
     Args:
-        ligand: input ligand
-        rmsf: rmsf on ligand atoms
+        mol: input ligand
+        xyz: ligand coordinates with ``shape=(n_frames, n_atoms, 3)`` (nm), in a
+            receptor-aligned frame
+        rmsf: per-atom RMSF (nm) of the ligand in the same frame
 
     Returns:
-        atom indices
+        atom indices [L1, L2, L3]
 
-    The selection is probably not invariant to changes in input atom order.
-
-    References:
-        [1] Baumann, Hannah M., et al. "Broadening the scope of binding free energy
-            calculations using a Separated Topologies approach." (2023).
+    Raises:
+        ValueError: if no candidate triangle keeps fixed mutual distances
     """
-    graph = nx.from_edgelist(
-        (b.GetBeginAtomIdx(), b.GetEndAtomIdx())
-        for b in mol.GetBonds()
-        if b.GetBeginAtom().GetAtomicNum() > 1 and b.GetEndAtom().GetAtomicNum() > 1
-    )
+    heavy = np.array([a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() > 1])
+    ref = xyz.mean(axis=0)
+    center = ref[heavy].mean(axis=0)
+    stable = {int(i) for i in heavy[rmsf[heavy] < _RMSF_CUTOFF]}
 
-    all_paths = [path for _, node_path in nx.all_pairs_shortest_path(graph) for path in node_path.values()]
-    path_lengths = {(path[0], path[-1]): len(path) for path in all_paths}
-    longest_path = max(all_paths, key=len)
+    def rank(system: set[int]) -> tuple[int, int, float]:
+        return -len(system & stable), -len(system), float(np.linalg.norm(ref[sorted(system)].mean(axis=0) - center))
 
-    center_idx = longest_path[len(longest_path) // 2]
-    cycles = nx.cycle_basis(graph)
-    if len(cycles) >= 1:
-        cycles = [cycle for cycle in cycles if rmsf[cycle].max() < _RMSF_CUTOFF]
+    systems = sorted(_ring_systems(mol) or [set(heavy.tolist())], key=rank)
+    candidate_sets = [sorted(s & stable) for s in systems] + [sorted(s) for s in systems]
 
-    if len(cycles) >= 1:
-        open_list = [atom_idx for cycle in cycles for atom_idx in cycle]
-    else:
-        open_list = list(graph.nodes)
+    # standard deviation over frames of each pairwise atom distance (nm)
+    dist_sd = np.linalg.norm(xyz[:, :, None, :] - xyz[:, None, :, :], axis=-1).std(axis=0)
 
-    distances = [path_lengths[(center_idx, atom_idx)] for atom_idx in open_list]
-    closest_idx = open_list[np.argmin(distances)]
+    def area(t: tuple[int, int, int]) -> float:
+        """Twice the area of the triangle spanned by the triplet."""
+        l1, l2, l3 = t
+        return float(np.linalg.norm(np.cross(ref[l2] - ref[l1], ref[l3] - ref[l1])))
 
-    if len(cycles) >= 1:
-        # restrict the list of reference atoms to select from to those that are in the
-        # same cycle as the closest atom.
-        cycle_idx = next(iter(i for i, cycle in enumerate(cycles) if closest_idx in cycle))
-        open_list = cycles[cycle_idx]
+    def l2_angle_offset(t: tuple[int, int, int]) -> float:
+        """Deviation (radians) of the L1-L2-L3 angle from 90 degrees."""
+        l1, l2, l3 = t
+        u, v = ref[l1] - ref[l2], ref[l3] - ref[l2]
+        return abs(float(np.arctan2(np.linalg.norm(np.cross(u, v)), u @ v)) - np.pi / 2)
 
-        distances = [path_lengths[(closest_idx, atom_idx)] for atom_idx in open_list]
+    def is_stiff(t: tuple[int, int, int]) -> bool:
+        """Whether all pairwise distances in the triplet stay fixed."""
+        l1, l2, l3 = t
+        return max(dist_sd[l1, l2], dist_sd[l1, l3], dist_sd[l2, l3]) < _LIGAND_DISTANCE_SD_CUTOFF
 
-    open_list = [idx for _, idx in sorted(zip(distances, open_list, strict=True)) if idx != closest_idx]
-    return [open_list[0], closest_idx, open_list[1]]
+    def triplets(l1: int, candidates: list[int]) -> Iterator[tuple[int, int, int]]:
+        """Candidate (L1, L2, L3) triplets for ``l1``, largest triangle first."""
+        pairs = itertools.combinations([i for i in candidates if i != l1], 2)
+        for a, b in sorted(pairs, key=lambda p: area((l1, *p)), reverse=True):
+            # order L2/L3 by geometry, not atom index, keeping the L1-L2-L3 angle near 90 degrees
+            yield from sorted([(l1, a, b), (l1, b, a)], key=l2_angle_offset)
+
+    def search(atoms: list[int]) -> tuple[int, int, int] | None:
+        """First stiff, non-linear triplet among ``atoms``, trying L1 nearest the center first."""
+        by_distance = sorted(atoms, key=lambda i: float(np.linalg.norm(ref[i] - center)))
+        stiff = (t for l1 in by_distance for t in triplets(l1, by_distance) if is_stiff(t))
+        return next((t for t in stiff if not _is_angle_linear(xyz, t)), None)
+
+    found = next((t for atoms in candidate_sets if len(atoms) >= 3 and (t := search(atoms)) is not None), None)
+    if found is None:
+        raise ValueError("no non-linear ligand atom triplet keeps fixed mutual distances")
+    selected = list(found)
+    if (rmsf[selected] >= _RMSF_CUTOFF).any():
+        print(f"Warning: Boresch ligand atoms {selected} do not all satisfy the RMSF stability criterion")
+    return selected
 
 
 def _filter_receptor_atoms(
     trj: mdtraj.Trajectory,
     ligand_ref_idx: int,
     rmsf: npt.NDArray,
-    min_helix_size: int = 8,
-    min_sheet_size: int = 8,
-    skip_residues_start: int = 20,
-    skip_residues_end: int = 10,
-    minimum_distance_nm=1.0,
-    maximum_distance_nm=3.0,
+    minimum_distance_nm: float = 0.4,
+    maximum_distance_nm: float = 3.0,
 ) -> list[int]:
     """Select possible protein atoms for Boresch-style restraints.
 
-    Based on the criteria outlined by Baumann et al.
+    Candidates are rigid (low RMSF) backbone and CB atoms, ordered by distance
+    to the first restrained ligand atom. Preferring nearby atoms keeps the lever
+    arm of the angle and dihedral restraints short, so the decoupled ligand is
+    held close to its bound pose.
 
     Args:
         trj: The system trajectory.
         ligand_ref_idx: first restrained ligand atom
         rmsf: per-atom RMSF (nm) computed against the caller's chosen reference
             frame, indexed by full-system atom index.
-        min_helix_size: The minimum number of residues that have to be in an alpha-helix
-            for it to be considered stable.
-        min_sheet_size: The minimum number of residues that have to be in a beta-sheet
-            for it to be considered stable.
-        skip_residues_start: The number of residues to skip at the start of the protein
-            as these tend to be more flexible.
-        skip_residues_end: The number of residues to skip at the end of the protein
-            as these tend to be more flexible
         minimum_distance_nm: Discard protein atoms that are closer than this distance
             to the ligand.
         maximum_distance_nm: Discard protein atoms that are further than this distance
             from the ligand.
 
     Returns:
-        The indices of protein atoms that should be considered for use in Boresch-style
-        restraints.
+        Indices of candidate protein atoms, nearest first.
 
     Raises:
         ValueError: if no suitable receptor atoms could be found
     """
-    assert min_helix_size >= 7, "helices must be at least 7 residues long"
-    assert min_sheet_size >= 7, "sheets must be at least 7 residues long"
-
-    backbone_idxs = trj.top.select("protein and (backbone or name CB)")
-    backbone: mdtraj.Trajectory = trj.atom_slice(backbone_idxs)
-
-    structure = mdtraj.compute_dssp(backbone, simplified=True).tolist()[0]
-
-    # following the SepTop reference implementation we prefer to select from alpha
-    # helices if they are dominant in the protein, but otherwise select from sheets
-    # as well.
-    n_helix_residues = structure.count("H")
-    n_sheet_residues = structure.count("E")
-
-    allowed_motifs = ["H"] if n_helix_residues >= n_sheet_residues else ["H", "E"]
-    min_motif_size = {"H": min_helix_size, "E": min_sheet_size}
-
-    residues_to_keep: list[str] = []
-
-    structure = structure[skip_residues_start : -(skip_residues_end + 1)]
-
-    for motif, _idxs in itertools.groupby(enumerate(structure), lambda x: x[1]):
-        idxs = [(idx + skip_residues_start, motif) for idx, motif in _idxs]
-
-        if motif not in allowed_motifs or len(idxs) < min_motif_size[motif]:
-            continue
-
-        # discard the first and last 3 residues of the helix / sheet
-        start_idx, end_idx = idxs[0][0] + 3, idxs[-1][0] - 3
-
-        residues_to_keep.extend(f"resid {idx}" for idx in range(start_idx, end_idx + 1))
-
-    rigid_backbone_idxs = backbone.top.select(" ".join(residues_to_keep))
-
-    if len(rigid_backbone_idxs) == 0:
+    candidates = trj.top.select("protein and (backbone or name CB)")
+    candidates = candidates[rmsf[candidates] < _RMSF_CUTOFF]
+    distances = np.linalg.norm(trj.xyz[-1, candidates] - trj.xyz[-1, ligand_ref_idx], axis=-1)
+    mask = (distances > minimum_distance_nm) & (distances <= maximum_distance_nm)
+    if not mask.any():
         raise ValueError("no suitable receptor atoms could be found")
-
-    trj_backbone_idxs = backbone_idxs[rigid_backbone_idxs]
-    rigid_backbone_idxs = rigid_backbone_idxs[rmsf[trj_backbone_idxs] < _RMSF_CUTOFF]
-
-    distances = scipy.spatial.distance.cdist(backbone.xyz[0, rigid_backbone_idxs, :], trj.xyz[-1, [ligand_ref_idx], :])
-
-    distance_mask = (distances > minimum_distance_nm).all(axis=1)
-    distance_mask &= (distances <= maximum_distance_nm).any(axis=1)
-
-    return backbone_idxs[rigid_backbone_idxs[distance_mask]].tolist()
+    return candidates[mask][np.argsort(distances[mask])].tolist()
 
 
 def _is_valid_r1(trj: mdtraj.Trajectory, r1: int, l1: int, l2: int, l3: int) -> bool:
@@ -394,14 +384,25 @@ def rdmol_to_mdtraj(mol: Mol) -> mdtraj.Trajectory:
         return mdtraj.load(tmp.name)
 
 
-def select_receptor_atoms_baumann(
+def _unwrap_around(trj: mdtraj.Trajectory, idx: int) -> mdtraj.Trajectory:
+    """Copy of ``trj`` with each atom moved to its periodic image nearest atom ``idx``."""
+    unwrapped = trj[:]
+    unwrapped.xyz = np.stack(
+        [x[idx] + np.asarray(delta_r(x, x[idx], box)) for x, box in zip(trj.xyz, trj.unitcell_vectors)]
+    )
+    return unwrapped
+
+
+def select_receptor_atoms(
     trj: mdtraj.Trajectory,
     ligand_ref_idxs: list[int],
     rmsf: npt.NDArray,
+    other_ligand_ref_idxs: list[int] | None = None,
 ) -> list[int]:
-    """Select possible protein atoms for Boresch-style restraints.
+    """Select protein atoms for Boresch-style restraints.
 
-    Uses the method outlined by Baumann et al [1].
+    Follows the validity checks of Baumann et al [1], but takes the nearest valid
+    R1 rather than the first in atom order.
 
     References:
         [1] Baumann, Hannah M., et al. "Broadening the scope of binding free energy
@@ -412,6 +413,8 @@ def select_receptor_atoms_baumann(
         ligand_ref_idxs: The indices of the three ligands atoms that will be restrained.
         rmsf: per-atom RMSF (nm) computed against the caller's chosen reference
             frame, indexed by full-system atom index.
+        other_ligand_ref_idxs: restrained atoms of a second ligand that shares
+            the receptor atoms; its restraint geometry must also be valid.
 
     Returns:
         The indices of the three atoms to use for the restraint
@@ -419,20 +422,31 @@ def select_receptor_atoms_baumann(
     Raises:
         ValueError: if no suitable receptor atoms could be found
     """
+    # the ligand may be imaged out of the pocket, so measure everything from L1's image
+    trj = _unwrap_around(trj, ligand_ref_idxs[0])
     receptor_idxs = _filter_receptor_atoms(trj, ligand_ref_idxs[0], rmsf)
 
-    l1, l2, l3 = ligand_ref_idxs
+    triplets = [ligand_ref_idxs]
+    if other_ligand_ref_idxs is not None:
+        triplets.append(other_ligand_ref_idxs)
 
-    valid_r1_idxs = (r1 for r1 in receptor_idxs if _is_valid_r1(trj, r1, l1, l2, l3))
+    valid_r1_idxs = (r1 for r1 in receptor_idxs if all(_is_valid_r1(trj, r1, l1, l2, l3) for l1, l2, l3 in triplets))
 
-    valid_r2_pairs = ((r1, r2) for r1 in valid_r1_idxs for r2 in receptor_idxs if _is_valid_r2(trj, r1, r2, l1, l2))
+    valid_r2_pairs = (
+        (r1, r2)
+        for r1 in valid_r1_idxs
+        for r2 in receptor_idxs
+        if all(_is_valid_r2(trj, r1, r2, l1, l2) for l1, l2, _ in triplets)
+    )
     # chosen to match the SepTop reference implementation at commit 3705ba5
     max_distance = 0.8 * (trj.unitcell_lengths.mean(axis=0).min(axis=-1) / 2)
     for found_r1, found_r2 in valid_r2_pairs:
-        valid_r3_idxs = [r3 for r3 in receptor_idxs if _is_valid_r3(trj, found_r1, found_r2, r3, l1)]
+        valid_r3_idxs = [
+            r3 for r3 in receptor_idxs if all(_is_valid_r3(trj, found_r1, found_r2, r3, l1) for l1, _, _ in triplets)
+        ]
 
         if len(valid_r3_idxs) == 0:
-            raise ValueError("could not find a valid R3 atom")
+            continue
 
         # TBD: Determine if it matters that this is different from Fig 3 of https://chemrxiv.org/engage/chemrxiv/article-details/6408d4f9cc600523a3df8c87
         # This checks that all protein atoms are within max distance from L1, P1, P2, but paper only says has to be from P1/P2
@@ -457,4 +471,4 @@ def select_receptor_atoms_baumann(
 
         return [found_r1, found_r2, found_r3]
 
-    raise ValueError("could not find a valid R3 atom within max distance")
+    raise ValueError("could not find valid R1, R2, R3 receptor atoms")

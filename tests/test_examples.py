@@ -451,12 +451,12 @@ def test_run_abfe(
 ):
     leg_results_hashes = {
         "solvent": (
-            "cda7fe864328c93ed9753e0324a969ba8dd8c95989c5c4dda0431caa68356916",
-            "9d718cae41d68a04bc39f3102ce45445c1c69f84983d3b85118ae8eedc8cbfe4",
+            "64925fb504e5357163fb861c4c6646ed7d4b7ec791139b91e382c8df45de7e30",
+            "5e7777eba88f4a3af4ec3f4564a59c717e84f69ee9a89aa750162f156454e20b",
         ),
         "complex": (
-            "f5a12e88a123e634935efc03a2498763d52b85598a837df9dd639c7c14439a72",
-            "da5fb456aafe6b3cacdcccb8e20b27bff228eb6b464cc70508027a7e1fa7c681",
+            "6826b660c37a7a3e99febd429807379a4fabb511c93a82710966eac22b604cd9",
+            "c2c3dd45fbaef5afdcf89ee073d76a9618e2e7ff82f1958bfbae3bc322dfed46",
         ),
     }
 
@@ -825,64 +825,64 @@ def test_run_rbfe_legs(
     # Hashes are of results.npz, lambda0_traj.npz and lambda1_traj.npz respectively.
     leg_results_hashes = {
         (2.5, False, "vacuum"): (
-            "9841cc2957f1f8e3b37e13845c0cf6de33d2f5c0583acf803dc36a7bc37c2af2",
-            "3059509033d2a61d73db30769386658d80e050b3ec8337b2a1a8b3305518fd3a",
-            "d096f7cd2ae71f06bfec2458e58c41260a0db73337336b40b864f3e69c47adfd",
+            "7cd070d4248552b911fe36258669e206247810a2c2e39d2c2d0f0ab46cf5bb5f",
+            "1a9490f7fa94ca974cb519b438fb23d10ef6ed91103b7faf78e2bfbe03b8dc7c",
+            "57fe3b97cec712994bf2fbcb42f68b1b4775ebf2da1ef601e284c8024e8a28fd",
         ),
         (2.5, False, "solvent"): (
-            "8707b746a553e3e915162b72cfba5abfd657d3a35fbed0f806380cd17509b85b",
-            "fe56dcbc43e24e3089cbc91ae3b41f5c8adff0e2f4d07b6d579c523fce4e0b38",
-            "11c526601e1730eafed7c94dc2ee3969035a6a4ce972838bfa47b2496ab30a7f",
+            "76cd8a768c5e3273a2043aeb219263103567341fda5cf3aad87c4f8272067439",
+            "239fb8ffc1fb286c7cbfef3f906f5a2d03d0320f7c79542b799ac7ee86b889b9",
+            "9a67a83dc6f6c414b7884a4c1016e9ab7de3596896612d2a3c4ede9f613122fd",
         ),
         (2.5, False, "complex"): (
-            "88437156ce28af8a0812e72bc97aa7351db1c523d3565818e3622734b20efa9a",
-            "ca3a977bc3ebb34145df1d330e7f115dba31938b729704d1ff347bca70ecaa85",
-            "0e7dfa23f49823b060eaf76d25d6e9d988ebcdeecf8b71dd637b5264cd76d85b",
+            "6999c49128bf7000ffb9595fd5544dcf82da8ef005025500652dc2025cb737a2",
+            "710ceb74ddc76d25dd753a547d75bf6f6b3ca480bbb7abb52de0c7ef8b67c16f",
+            "736a7a47cc506c3287fccd64fa26d2d52da354e18163198cc82bfbe87d561e9e",
         ),
         (2.5, True, "vacuum"): (
-            "90fab8ea1b1d4fcefd57c0f8d8153dfae9c80727f64c737cad0ba2d03c43c2eb",
-            "66ee60e4275c3ee39011d47978997b88907a9aa6aa3a91db03420e5e66549a33",
-            "7c7220e212b39c6be81e42eca31a1088d090c60fbdf4c760b2aef60bfaf08a81",
+            "7d582c077052fa5dad43049fef13b010c2ba813aa12e413f6ef2d2762c4d6894",
+            "a2e3e9c4c48afc7175a6a6936591853ef70b4ce9a2d8295fd129f6770613d453",
+            "5562c0ef657736da2befd521853989027baa8d7087c542ba4b8338db9417ab1f",
         ),
         (2.5, True, "solvent"): (
-            "3d779c1049d1dc164d22cdd17b331f564bccdfa556d26c1e0dfedfe9810b50a9",
-            "e5fe80f21abae7a8eb8d83c7e9e766ec8b8aba69b05dcd772fcfe6298d5d3702",
-            "df017f5c5d0c6963319ea22235fdc7c9009227620b9dac12e306c4c8d6b5472e",
+            "4d1827add878f3f2040f811d29339f42998399fb51b87f357c0a17073d7b7846",
+            "17fa59f39b28e0afc22d728078b7db582453c4ae6fb5488ae5dee4ce353254bb",
+            "8a4a8b9695e5563b77414ad3a476a41bde147eaa702a8de86ed3a2dd316b21f4",
         ),
         (2.5, True, "complex"): (
-            "2f480860615ca72c6c918008bffdcd0e34d4f87c0fcfccf0ecea5f722a1d0aab",
-            "59871639fc5de98fbfec23b5760bcc816a8014db89fd4aa48097aef51e11363f",
-            "ed037c6ab953121eaa290c3a5ca787636a24d4713069303b79d6adefa6b52d86",
+            "3fbbc72f0ad99d786c3cc94b30694f0a3de67925635c2a624fe904361c8dfcaa",
+            "6341d46450246f223760e690120e92711529443d5742b7e8f8ea626c6ed297d7",
+            "25d5171fec3fec6fdd3485247a5a09c4de30f4dfd2debf6c0124a218299c6bbf",
         ),
         (4.0, True, "vacuum"): (
-            "c4f694e102137035416dd719359defbcd597041017dd0595267017355d4d3e8a",
-            "c75f834dd1be58408c48c5cde642e3c53bc750f12a509f60746bb569fed26875",
-            "cb67ec425c3d7945da3f77342da36b1ac0ee2d47a42051a6476e61d506dbd7ab",
-        ),
-        (4.0, True, "solvent"): (
-            "da32960afce32b2b02a483bb626a5c9fefb49750f800436f412d1ddc6e41663c",
-            "19e7814d4448b7def28d320b5fe63a24dffab6daf758775e2921e0230a0f9a37",
-            "6a6070255696efecc71cb8c909ec698d7a5234496c77081573ba5e8af5f89c27",
-        ),
-        (4.0, True, "complex"): (
-            "20c11db93c8d6ea6ba3cb010ebbadd9b4b4708b04f03e5f82cc0654fc3216c3e",
-            "28d5e7ecda895714e5ada99f28f87dbb22dba373efcd057c62e0b76ef4421126",
-            "a38015c27b6925d8b8fabc6ec76dd42d6f7907a2f40e2754379d68fdd93e577f",
+            "b2d263bda26cb3e23d0d226f8dace9f0599dc4c72baa3ffb9a57aa10593dd039",
+            "8e0f2d8de49599cdd300672cd7ca0e56fbe7bd7ccb371ca481c2cc3f53a33012",
+            "01041663e514dfdecf6487fe3ab4e6a08462ed6ce5368797f4f698f10e4f3054",
         ),
         (4.0, False, "vacuum"): (
-            "ac81e6f2e4a169fba50944f36a3c633a9eed53fca4833ac27ca95f67290f833a",
-            "4148a6bf02aa32afc031b45b18c5441e3d74cbfcbe6190f6608771a4c2fca7ec",
-            "de5d8138d3895fb0e9abc0605d53a4d35a3c228f22fca407d932527b7e8f3185",
+            "8b531b26c53ff1cf846bb2fb6d2d7a46fca6e39b113bcdf191a5122cf43ea30e",
+            "30f886aa422b67560d369061d6462aa43bd5bcf531914f232911adffb3f22a84",
+            "58cca6f72298ac66a5165c584bb3860452c86a5d16600ac52aa52c754135a2fb",
+        ),
+        (4.0, True, "solvent"): (
+            "d8e507e65af5bede5ce0336b214ad9fa1267b1668909b70dc048235b10525065",
+            "93606750b569f4e0e1ce35b20e11740d344ae75ed829dc6a5585016107a1908e",
+            "164c70a66d16f1c7756f9ce9d238b5d1f996c4baf5b447e6431881bbeb87abc8",
         ),
         (4.0, False, "solvent"): (
-            "efbc8b7bc028d1d478b8b2cec4b6cee7c53c127fa933154fd131ea85d67a268a",
-            "35615cb72133fdaeaaef27e8cbf2b5cdfdd7cf2f055f6c7e182481ccf9284bd6",
-            "0fbcd28546d0d6c541681fe8745e83a25abc111dbc815d7ee8a551fd5f56fd20",
+            "0078b2e08d4376c99827bb8f254ec4613b55cc8156d1ce3b6bf4833e322fd98b",
+            "8a83a55a72eecb790289d742ae8aa4c67726ec563ba4a8a1c93b0e5ecb4c32b5",
+            "53c0d8384152fa78a25195b3ddd1e36ebf7ffd0b402e986a121cb656c5c01bfb",
+        ),
+        (4.0, True, "complex"): (
+            "eaa533713e1d6c3678fa97af054d6c9ecf1e4040a9d1a68c5342d8d7c5a2bd08",
+            "2e2f51107a3ab3e70e95e91b8fdde100da072db76dbd071428136be9c2261d48",
+            "bca10f56c3c0c48a47546ccaeeb70aeec5e5029be9567f93a58e9cc67977fda0",
         ),
         (4.0, False, "complex"): (
-            "262cf12a9da2d69338c5b190c3e2260dcead7c5091733b929e400150d10145c2",
-            "7a24ff6185e8ce1904f655bdc201d8b61dc0f6742ba329a6ce79efe4bf6e681f",
-            "afcc1fe25409b3475b543a47c7c2bbe2b1384c9e7df1e265b0a36d47641cb2a7",
+            "d7decaa668748f979510b87fee3c94b9ce29401060165b99df0de659e49169cb",
+            "77a274a2dcaa9bb36b91263f2157f23941ea5e5cf5bbb702f6acaaffc4849c6a",
+            "47341009b92d6136dd1dbf80bca3574caaf474d9e750d5f6511c66a0f142dad8",
         ),
     }
     with resources.as_file(resources.files("tmd.testsystems.fep_benchmark.hif2a")) as hif2a_dir:
@@ -1131,28 +1131,28 @@ def test_rest_ligand_flexibility(
 ):
     leg_hashes = {
         (False, "vacuum"): (
-            "21aef59ab429b90d40b719ea79e43e675e0edbac8d3f7e3b36e53360128ac90b",
-            "4d2344370162d4eb4efa9de1c9fa3788ab21939d1af6f13cebdd0f74f073e348",
+            "4b4f4aae7d9af242e9fd4c15269378db5d99da7a20ae2553e4db2e0b96bd16e5",
+            "9b2d35221fe9889c441cd75e572dd4bf0c73c6e38062d9e302dd4c269bed63f8",
         ),
         (False, "solvent"): (
-            "e4d6a57ef06d9e2c68f6919b095a70023e4d50e536d96722bc3b9c9e26fc9fb6",
-            "dfd49d28092ce3ec6f9d603aa279a5d6689741c5b3dcddbe4e69935f864a3bdf",
+            "113fd0d787db8cec3b9d5975f9a7025684fe032bac8fe938f88c99d4e8cebc32",
+            "1b325c7716222c9c9343792b8f1b6fcfb25ca34c789690177f751c81505a46ec",
         ),
         (False, "complex"): (
-            "aa5b9701189e640dd3746bef319e28c8a99c69571a238148a4cfed381114cc6a",
-            "f700c19c12a6ab02b59906448bc5b61d216cfda2d9b83db8b56e816e1f54ba15",
+            "e196c48ef8ceb0ea94ef4511d3be45925e35b68b880ccf85319039007db9902c",
+            "21627d316581526ad64d947850b834ff8ce1705d6fbb252cc72b7bd92e9f4d4f",
         ),
         (True, "vacuum"): (
-            "dec9db1b3265cc32b49fbea85a18b0317b4069f1537d8d719823bf999ca21e38",
-            "487d1403ba47e32386c0d4c687e6f791e9bc225c1c499fd22f0511a2153254af",
+            "46fa4e9e79cf8a13ce14c127e96da32282b20ee77673ed905d86c4b27d225766",
+            "f7b575dd76564c2d4deb3ff3fd7390849100604ed9a6fc738ee334d5e7192317",
         ),
         (True, "solvent"): (
-            "49cf0ae8adf008af8644b4c24de945c81fd22320c020a7c55540e39c026781b6",
-            "d8d4b87579f3dabd6f5096900a6a15242d890cdc378925128564cb0e42a81b7b",
+            "e91aa5cdb510ea0dc834113897bb750362158f0f762252c8dea96234a68a6a5e",
+            "0cccde03c130e42ade100b678e4d74014fc21725002240951f27e2b3b7851a5e",
         ),
         (True, "complex"): (
-            "657e64344b19ec3e0996d92c25f7ec3d87ee4d8588c138795a0f621cfb8caa99",
-            "8af6361aa154494f881d7d3083cb08dc77183a500610fdaa3fe04174dbb70933",
+            "c35b886ff9b09fc2e215aebab8d98c231228e87dcab3df6b9f9608f448a2229b",
+            "d62bffbd0099442aeccc2c1434fae86c67ba1e5cc1dc719b612ce30c53a38b12",
         ),
     }
 
@@ -1233,44 +1233,44 @@ def test_run_rbfe_legs_local(
     # Hashes are of results.npz, lambda0_traj.npz and lambda1_traj.npz respectively.
     leg_results_hashes = {
         ("solvent", 400, True): (
-            "69789666e2fede31df73b9e56d278d3533e08424b88506ebec6c0e067bd7c8e7",
-            "3d00abcbebf536267ca9bc37a7a384f56fc6e97e000827593f16160e519f6f5f",
-            "b6cfced82446ac70ecd0c2062606dfbfd8662a3be9d1e43f668d65b5d89f98e2",
+            "2537eee2845628b7f9592dddab51b57317e5b715c66e5e9ec32216935bfab15a",
+            "22182946bf221193408844224c3529f66fdf96009a3e67de2fa344ad5cf97ae6",
+            "dcf3ce4cc663c1136e7761da147a1283e8d7a691c73dfe8c7878ab9da90c628c",
         ),
         ("complex", 400, True): (
-            "79e25e0797fd8f2a48a2ff629b2e32030422d41854f794bae1922cdbf1f892d1",
-            "db1f610ada0a39d641e3227d100633a24ed25519e6df7d94ee253203e3ed1f7d",
-            "60d5a99833296e8345c54595308b8098d373cf0e8ea5f933a44782377d073e4e",
+            "80768d2617f813e142bd49e289aedf66452be55fca1bc552f305027d83f1a548",
+            "61bbb1695a7eb4a6fbadde5e68789a2376401091253fcfec1cdcc8adb438265f",
+            "4de68ba1582be773a1991c4d3e62b98fe210e3211c6fed8e3e1b9f10f8248572",
         ),
         ("solvent", 390, True): (
-            "3c302ff9d875be3f8a4f0b4de9a449c426d03a3cc03cdbb559948c1b4c6e32ee",
-            "cd05d893e267798e678e449b0fe0505b71103df4d1fbf9e3de9ce23bb1098140",
-            "ff1a60c6fbbd5700658c27fd56f6a49203e1720f168eb1ba071632045f1ca658",
+            "3e02c5913a5641ab411982732aa20b4a9bb0265812f0bc1f215de3f6e85f01f2",
+            "2c8380bd4d1df8af4efe6ea4f5edf35cbd2ca56ee484f38a2f61e5e5d156fbe7",
+            "86d138b462e918ead7aed873bfa2e5ad9f48c6644bdc743c5fa13dc907a9875c",
         ),
         ("complex", 390, True): (
-            "5cc2933ef6b46d1169dff36ee892fcb0a3dccc69c1e1ab4700c60f8ea1f3efb4",
-            "c253e9f1b6d4770b3e21c6200835d1001137e542ff608460ea8426e78a60a5dc",
-            "14f0762825ddebbbc2e5a5002f0789159a02a133f74459a74597101bee0e85d8",
+            "109fb6addd582d1fa7e612c0ce42fa66cebbe5dceb4994dcbc69667dae23c91e",
+            "a7abba08275e25f4c39b2f29fb341fb0db22740ea1d80718400c05917b4442f7",
+            "6d37144beccd763c740bb2feedbcfd0097109a2f8a4f6e29729b7208308527ed",
         ),
         ("solvent", 400, False): (
-            "3cbb694e1cac598a8d0133f1c6c0aec0d83bf4d32cdfb5b03ea4d2902e528363",
-            "e4d9f1337a6b62f89f6d01e2a7fde14a16eca9e5aa2d33dfa5f6f94aa4c118c9",
-            "6e7ab778446dc39a8fe55b92b0146b8f1dc3eda00fbbd882bf628ac95aaf2c5c",
+            "b2597c3840f432ac8576bcfe9351609ece3f0d7659e80d18cbe0f190f79f8ca9",
+            "1b62e684f0f7e076a53a49e4d8b4e41a01d27329f3051016eff7feca62f5dd0b",
+            "181b628f62f40e772abc59d8de076352f0f9840c4e986a918b629f1b82737b57",
         ),
         ("complex", 400, False): (
-            "096a1ed37f8cec1b38016b5834db90b3493680d6b90b8e105f4394082fb1c5aa",
-            "1aa33160fc164b090489dc2e96830939c86107081dd771ccdfcf02fa45d22f91",
-            "9c5e8806d43c13d4882396a3e619ffde2d9dd39b3a3ed2f30679d9d80ef153b2",
+            "306e592a9a8c4f960960afd29875d4d29c37ee2af29f4d720f43abe3ae8f274b",
+            "10647744a61ccf5fad2d494b6aab606cb5445d4e1d84ed05bbd4fcbc82efd808",
+            "9cf5651fb43bf7853d06f249034801d6e79f50bec121916f54c28688104880a8",
         ),
         ("solvent", 390, False): (
-            "c84e8753a08c4dff55a7a1b63eef4926970e665122e5596a0c2944373eaefb89",
-            "82649e7cd7f02303c90fb76fe266b52096c01dc60155af4ccc21e9f8c146ef48",
-            "20a94debe4715ea44ee0221205ed4723f67274cb55144e8980a8901838cbecf5",
+            "3add8910d1e7f2af41460745ddcb9cf7d43b9238b759ac7782d8bf1c83e60a1c",
+            "a2669ff166aef7e810cd1e852e888f8efd29d6baf353eb1322b34567e1ccddff",
+            "330ce51d6cdedb6a63288314c633a49ed566f2c269c494317e9e224dd3dad481",
         ),
         ("complex", 390, False): (
-            "f6943ec6665a0f1cea99a10fd55d68c0c49329b12c98470aab38ffd29d65933b",
-            "821186501bc84bdae7c62fb33ce4d4e5b88a4456f80a053fab510942440c030f",
-            "d49df611b33c5f047934e551123591e8cbc139b81e47cbd5e85fbcd89dbf4e1e",
+            "8b8ce900db185534f6973791a9c019663a1b819356acc0bb217a0bd98a010ed4",
+            "685b734e5f337e4b48eed14038709c80ceb6d82e4479ca7098972fdd3446d88b",
+            "b5b3c49aa9daef18581bad209c192f44e3b22ba25abb9e632ff9c5f156a898e8",
         ),
     }
     with resources.as_file(resources.files("tmd.testsystems.fep_benchmark.hif2a")) as hif2a_dir:
