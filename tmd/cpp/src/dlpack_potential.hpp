@@ -28,16 +28,18 @@ namespace tmd {
 //
 // Tensor shapes and dtypes:
 //   x      : [batches, M, 3], RealType on CUDA device (always non-null)
-//   p      : [P],             RealType on CUDA device (nullptr if P == 0 or d_p == nullptr)
-//   box    : [batches, 3, 3], RealType on CUDA device (always non-null)
-//   du_dx  : [batches, M, 3], RealType on CUDA device (nullptr if forces not requested)
-//   du_dp  : [P],             RealType on CUDA device (nullptr if param grads not requested or P == 0)
-//   u      : [batches],       double   on CUDA device (nullptr if energy not requested)
-//   stream : uintptr_t representation of the active cudaStream_t
+//   p      : [P],             RealType on CUDA device (nullptr if P == 0 or d_p
+//   == nullptr) box    : [batches, 3, 3], RealType on CUDA device (always
+//   non-null) du_dx  : [batches, M, 3], RealType on CUDA device (nullptr if
+//   forces not requested) du_dp  : [P],             RealType on CUDA device
+//   (nullptr if param grads not requested or P == 0) u      : [batches], double
+//   on CUDA device (nullptr if energy not requested) stream : uintptr_t
+//   representation of the active cudaStream_t
 //
-// Note: The callback (or the DLPack consumer it passes tensors to) takes ownership
-// of calling each non-null DLManagedTensor::deleter. The underlying device memory
-// remains owned by DLPackPotential and is valid only for the duration of the callback.
+// Note: The callback (or the DLPack consumer it passes tensors to) takes
+// ownership of calling each non-null DLManagedTensor::deleter. The underlying
+// device memory remains owned by DLPackPotential and is valid only for the
+// duration of the callback.
 using DLPackCallback = std::function<void(
     DLManagedTensor *x, DLManagedTensor *p, DLManagedTensor *box,
     DLManagedTensor *du_dx, DLManagedTensor *du_dp, DLManagedTensor *u,

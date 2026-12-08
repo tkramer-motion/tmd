@@ -22,15 +22,22 @@ Supports:
     :class:`~tmd.potentials.torch_potential.TorchPotential`.
   * Stripping dummy atoms at ``SingleTopology`` end-states (``lambda=0`` / ``lambda=1``)
     and unwrapping molecules across periodic boundaries.
-  * Building exact mechanical-embedding ML/MM endpoint systems where host-host and
+  * Building mechanical-embedding ML/MM endpoint systems where host-host and
     host-ligand nonbonded interactions remain on TMD's CUDA MM kernels while the
-    ligand intramolecular potential interpolates cleanly from classical MM to HyFF:
+    ligand intramolecular potential interpolates from classical MM (including
+    TMD's as-simulated intramolecular reaction-field pairlist) to gas-phase HyFF:
 
         U(lam_ml, x) = U_MM_host_and_ixn(x)
                      + (1 - lam_ml) * U_MM_lig_intra(x_lig)
                      + lam_ml * (U_HyFF(x_lig) - E_offset)
+
+    Note: Because TMD uses reaction-field electrostatics for intramolecular 1-4+
+    pairs while HyFF evaluates gas-phase Coulomb electrostatics, strongly polar
+    zwitterions can experience a small reaction-field self-term offset between
+    the classical and mechanical-embedding states.
 """
 
+import warnings
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
@@ -285,6 +292,7 @@ class HyFFBackend:
         self._nn_model.eval()
         self._cutoff = float(self._model.cutoff)
         self._fast_engines: dict[tuple[tuple[int, ...], int, int], Any] = {}
+        self._fast_engine_disabled: bool = False
 
     @staticmethod
     def _import_hyff():
@@ -299,6 +307,8 @@ class HyFFBackend:
         return hyff
 
     def _get_fast_engine(self, pos_ang_single: Any, z_t: Any, total_charge: int, multiplicity: int) -> Any:
+        if self._fast_engine_disabled:
+            return None
         z_key = tuple(int(v) for v in z_t.detach().cpu().tolist())
         key = (z_key, int(total_charge), int(multiplicity))
         eng = self._fast_engines.get(key)
@@ -311,7 +321,22 @@ class HyFFBackend:
                     old_eng.close()
             pos_np = pos_ang_single.detach().cpu().numpy().astype(np.float32)
             z_np = np.asarray(z_key, dtype=np.int64)
-            eng = self._model.create_engine(pos_np, z_np, cell=None, charge=total_charge, multiplicity=multiplicity)
+            try:
+                eng = self._model.create_engine(pos_np, z_np, cell=None, charge=total_charge, multiplicity=multiplicity)
+            except RuntimeError as exc:
+                # HyFF v1.5 Gen-1 models (presto..largo) cap compiled engines at 2 per process
+                # via CompiledEngineProcessLimitError; fall back cleanly to the GPU eager model.
+                if "compiled engine construction refused" in str(exc).lower() or (
+                    type(exc).__name__ == "CompiledEngineProcessLimitError"
+                ):
+                    warnings.warn(
+                        f"HyFF compiled-engine per-process limit reached for {self.model_name!r}; "
+                        "falling back to eager GPU model evaluation for remaining ligands.",
+                        RuntimeWarning,
+                    )
+                    self._fast_engine_disabled = True
+                    return None
+                raise
             self._fast_engines[key] = eng
         return eng
 
@@ -337,28 +362,29 @@ class HyFFBackend:
         z = atomic_numbers.to(device=self.device, dtype=torch.int64)
         batches, n_atoms, _ = pos.shape
 
-        # Fast zero-CPU-roundtrip path for single-molecule CUDA evaluation (NEQ MD steps)
+        # Fast zero-CPU-roundtrip path for single-molecule CUDA force evaluation (NEQ MD steps).
+        # Skip compiled-engine creation for energy-only calls so Gen-1 models don't exhaust their
+        # per-process compiled-engine budget during Stage 2 reweighting.
         if (
             batches == 1
+            and compute_forces
             and self.device.type == "cuda"
             and self.engine_mode != "eager"
+            and not self._fast_engine_disabled
         ):
             eng = self._get_fast_engine(pos[0], z, total_charge, multiplicity)
-            e_gpu, f_gpu, _ = eng.eval_gpu(pos[0])
-            energies = e_gpu.to(device=positions_angstrom.device, dtype=torch.float64).reshape(1)
-            forces = (
-                f_gpu.to(device=positions_angstrom.device, dtype=positions_angstrom.dtype).reshape(1, n_atoms, 3)
-                if compute_forces
-                else None
-            )
-            return energies, forces
+            if eng is not None:
+                e_gpu, f_gpu, _ = eng.eval_gpu(pos[0])
+                energies = e_gpu.to(device=positions_angstrom.device, dtype=torch.float64).reshape(1)
+                forces = f_gpu.to(device=positions_angstrom.device, dtype=positions_angstrom.dtype).reshape(
+                    1, n_atoms, 3
+                )
+                return energies, forces
 
         # Batched GPU/CPU path (zero CPU roundtrips for both energy-only and forces)
         flat_pos = pos.reshape(batches * n_atoms, 3)
         flat_z = z.unsqueeze(0).expand(batches, n_atoms).reshape(batches * n_atoms)
-        batch_idx = torch.repeat_interleave(
-            torch.arange(batches, device=self.device, dtype=torch.int64), n_atoms
-        )
+        batch_idx = torch.repeat_interleave(torch.arange(batches, device=self.device, dtype=torch.int64), n_atoms)
         ptr = torch.arange(0, (batches + 1) * n_atoms, n_atoms, device=self.device, dtype=torch.int64)
         batch = {
             "positions": flat_pos,
@@ -374,8 +400,10 @@ class HyFFBackend:
         if compute_forces:
             e_t, f_t = hyff_energy_forces(self._nn_model, batch, edges)
             energies = e_t.detach().to(device=positions_angstrom.device, dtype=torch.float64).reshape(batches)
-            forces = f_t.detach().to(device=positions_angstrom.device, dtype=positions_angstrom.dtype).reshape(
-                batches, n_atoms, 3
+            forces = (
+                f_t.detach()
+                .to(device=positions_angstrom.device, dtype=positions_angstrom.dtype)
+                .reshape(batches, n_atoms, 3)
             )
             return energies, forces
 
@@ -517,9 +545,17 @@ class HyFFEnergyModel:
             return z_cache[device]
 
         def _scale_from_params(params: Optional[Any], x: Any) -> Any:
+            batches = int(x.shape[0])
             if params is None or params.numel() == 0:
-                return torch.ones((), dtype=torch.float64, device=x.device)
-            return params[0].to(dtype=torch.float64)
+                return torch.ones((batches,), dtype=torch.float64, device=x.device)
+            p_flat = params.to(dtype=torch.float64).reshape(-1)
+            if p_flat.numel() == 1:
+                return p_flat.expand(batches)
+            if p_flat.numel() == batches:
+                return p_flat
+            raise ValueError(
+                f"Expected 0, 1, or batches={batches} scale parameters for HyFF TorchPotential, got {p_flat.numel()}"
+            )
 
         class _BackendEnergyFn(torch.autograd.Function):  # type: ignore[name-defined]
             @staticmethod
@@ -562,7 +598,7 @@ class HyFFEnergyModel:
             assert forces_ev_ang is not None
             u_shifted = e_ev.to(dtype=torch.float64) * EV_TO_KJ_MOL - float(energy_offset_kj)
             du_dx_kj_nm = (-forces_ev_ang.to(dtype=x_nm.dtype)) * EV_PER_ANGSTROM_TO_KJ_MOL_PER_NM
-            return scale * u_shifted, scale.to(dtype=x_nm.dtype) * du_dx_kj_nm
+            return scale * u_shifted, scale.to(dtype=x_nm.dtype).reshape(-1, 1, 1) * du_dx_kj_nm
 
         return TorchPotential(
             num_atoms=num_atoms,
@@ -779,9 +815,7 @@ def build_endpoint_mlmm_system(
 
         host_masses = np.asarray(host_config.masses, dtype=np.float64)
         if use_hmr:
-            host_masses = np.asarray(
-                model_utils.apply_hmr(host_masses, hs.bond.potential.idxs), dtype=np.float64
-            )
+            host_masses = np.asarray(model_utils.apply_hmr(host_masses, hs.bond.potential.idxs), dtype=np.float64)
             if bond_idxs.size > 0:
                 lig_masses = np.asarray(model_utils.apply_hmr(lig_masses, bond_idxs), dtype=np.float64)
         masses = np.concatenate([host_masses, lig_masses])

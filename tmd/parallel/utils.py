@@ -43,7 +43,10 @@ def get_gpu_count() -> int:
     try:
         output = check_output(["nvidia-smi", "-L"])
         num_gpus = len([x for x in output.split(b"\n") if len(x)])
-    except (FileNotFoundError, CalledProcessError):
+    except FileNotFoundError:
+        return 0
+    except CalledProcessError:
+        # Handle hosts where nvidia-smi exists but NVML has a minor driver/library mismatch
         num_gpus = _get_gpu_count_libcuda()
     if num_gpus == 0:
         return 0

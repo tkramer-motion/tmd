@@ -15,7 +15,7 @@
 import numpy as np
 import pytest
 from rdkit import Chem
-from rdkit.Chem import AllChem
+from rdkit.Chem import rdDistGeom
 
 torch = pytest.importorskip("torch")
 
@@ -45,7 +45,7 @@ from tmd.potentials.torch_potential import TorchPotential
 
 def _embed_smiles(smiles: str) -> Chem.Mol:
     mol = Chem.AddHs(Chem.MolFromSmiles(smiles))
-    AllChem.EmbedMolecule(mol, randomSeed=42)
+    rdDistGeom.EmbedMolecule(mol, randomSeed=42)
     return mol
 
 
@@ -221,7 +221,9 @@ def test_tier1b_neq_switching_and_two_stage_exact_harmonic_free_energy():
         return float(0.5 * k0 * np.sum(x**2)), k0 * x
 
     def _eval_u1(x, box):
-        du_dx, _, u = u1_pot.execute_host(x, np.array([1.0]), box, compute_du_dx=True, compute_du_dp=False, compute_u=True)
+        du_dx, _, u = u1_pot.execute_host(
+            x, np.array([1.0]), box, compute_du_dx=True, compute_du_dp=False, compute_u=True
+        )
         assert du_dx is not None and u is not None
         return float(u), du_dx
 
@@ -240,14 +242,23 @@ def test_tier1b_neq_switching_and_two_stage_exact_harmonic_free_energy():
     w_fwd, final_coords, _ = run_neq_switches_cpu(
         _eval_u0, _eval_u1, masses, start_coords, start_boxes, lambdas_fwd, neq_params, np.random.default_rng(11)
     )
-    jarz_res = estimate_direct_reweighting(w_fwd, temperature=temperature, n_bootstrap=100, seed=12, method="neq_jarzynski_exp")
+    jarz_res = estimate_direct_reweighting(
+        w_fwd, temperature=temperature, n_bootstrap=100, seed=12, method="neq_jarzynski_exp"
+    )
     assert jarz_res.ess > 5.0 * tier1a_res.ess  # NEQ dramatically improves ESS over direct EXP
     assert abs(jarz_res.dG_kj - dG_01_exact) < max(3.0 * jarz_res.dG_err_kj, 1.0)
 
     # Reverse NEQ switches (1 -> 0) from exact State 1 equilibrium samples -> Crooks BAR
     start_coords_1 = x1_shift[None, :, :] + rng.normal(0.0, np.sqrt(kT / k1), size=(n_switches, n_atoms, 3))
     w_rev, _, _ = run_neq_switches_cpu(
-        _eval_u0, _eval_u1, masses, start_coords_1, start_boxes, lambdas_fwd[::-1], neq_params, np.random.default_rng(13)
+        _eval_u0,
+        _eval_u1,
+        masses,
+        start_coords_1,
+        start_boxes,
+        lambdas_fwd[::-1],
+        neq_params,
+        np.random.default_rng(13),
     )
     df_bar, df_bar_err = solve_bar_np(w_fwd, w_rev)
     dG_bar_kj = df_bar * kT
@@ -367,9 +378,7 @@ def test_solvated_gpu_tier1a_and_tier1b_exact_identity():
     np.testing.assert_allclose(res_1a.dG_kj, shift_kj, atol=1e-5)
     np.testing.assert_allclose(res_1a.ess, 4.0, atol=1e-5)
 
-    neq_p = NEQSwitchingParams(
-        n_switches=4, n_steps=30, dt=1e-3, use_barostat=True, bidirectional=True, reverse_eq_steps=15, use_gpu=True
-    )
+    neq_p = NEQSwitchingParams(n_switches=4, n_steps=30, dt=1e-3, use_barostat=True, bidirectional=True, use_gpu=True)
     res_1b = run_neq_endstate_correction(
         frames,
         boxes,
@@ -380,7 +389,364 @@ def test_solvated_gpu_tier1a_and_tier1b_exact_identity():
         real_atom_idxs=real_lig_idxs,
         neq_params=neq_p,
         energy_offset_kj=0.0,
+        reverse_coords_nm=frames,
+        reverse_boxes_nm=boxes,
     )
     assert res_1b.method == "neq_crooks_bar"
     np.testing.assert_allclose(res_1b.dG_kj, shift_kj, atol=1e-4)
     np.testing.assert_allclose(res_1b.ess, 4.0, atol=1e-4)
+
+
+@pytest.mark.nocuda
+def test_is_reliable_checks_stage2_ess_and_bar_overlap():
+    # Two-stage BAR must check Stage 2 ESS and psis_k even when error is tiny
+    low_ess_two_stage = ReweightingResult(
+        dG_kj=1.0,
+        dG_err_kj=0.1,
+        ess=3.0,
+        ess_fraction=0.03,
+        psis_k=0.4,
+        delta_u_std=4.0,
+        n_samples=100,
+        energy_offset_kj=0.0,
+        method="neq_crooks_bar_two_stage",
+        delta_u=np.linspace(-1.0, 1.0, 50),
+        reverse_delta_u=np.linspace(-1.0, 1.0, 50),
+    )
+    assert not low_ess_two_stage.is_reliable
+
+    high_k_two_stage = ReweightingResult(
+        dG_kj=1.0,
+        dG_err_kj=0.1,
+        ess=60.0,
+        ess_fraction=0.60,
+        psis_k=0.85,
+        delta_u_std=1.0,
+        n_samples=100,
+        energy_offset_kj=0.0,
+        method="neq_crooks_bar_two_stage",
+        delta_u=np.linspace(-1.0, 1.0, 50),
+        reverse_delta_u=np.linspace(-1.0, 1.0, 50),
+    )
+    assert not high_k_two_stage.is_reliable
+
+    good_two_stage = ReweightingResult(
+        dG_kj=1.0,
+        dG_err_kj=0.5,
+        ess=60.0,
+        ess_fraction=0.60,
+        psis_k=0.3,
+        delta_u_std=0.8,
+        n_samples=100,
+        energy_offset_kj=0.0,
+        method="neq_crooks_bar_two_stage",
+        delta_u=np.linspace(-1.0, 1.0, 50),
+        reverse_delta_u=np.linspace(-1.0, 1.0, 50),
+    )
+    assert good_two_stage.is_reliable
+
+    # Single-stage BAR with completely disjoint w_fwd and -w_rev must be flagged unreliable
+    disjoint_bar = ReweightingResult(
+        dG_kj=0.0,
+        dG_err_kj=0.2,
+        ess=50.0,
+        ess_fraction=1.0,
+        psis_k=0.0,
+        delta_u_std=1.0,
+        n_samples=50,
+        energy_offset_kj=0.0,
+        method="neq_crooks_bar",
+        delta_u=np.linspace(100.0, 105.0, 50),
+        reverse_delta_u=np.linspace(100.0, 105.0, 50),
+    )
+    assert not disjoint_bar.is_reliable
+
+
+@pytest.mark.nocuda
+def test_bidirectional_neq_warns_without_reverse_equilibrium_and_accepts_explicit_reverse():
+    import warnings
+
+    from tmd.fe.hyff_reweighting import run_neq_endstate_correction
+    from tmd.ff import Forcefield
+
+    mol = _embed_smiles("C")
+    ff = Forcefield.load_from_file("smirnoff_2_0_0_sc.py")
+    conf_nm = np.asarray(mol.GetConformer(0).GetPositions(), dtype=np.float64) * 0.1
+    frames = np.broadcast_to(conf_nm[None, :, :], (4, mol.GetNumAtoms(), 3)).copy()
+
+    def _mock_ev(pos_ang, z, charge, mult):
+        return 0.05 * torch.sum(pos_ang**2, dim=(-1, -2))
+
+    model = HyFFEnergyModel.from_torch_fn(_mock_ev, name="mock_bidir", device="cpu")
+    neq_p = NEQSwitchingParams(n_switches=2, n_steps=4, dt=1e-3, bidirectional=True, reverse_eq_steps=2, use_gpu=False)
+
+    with pytest.warns(UserWarning, match="reverse_coords_nm"):
+        res_approx = run_neq_endstate_correction(
+            frames, None, mol, ff, model, host_config=None, neq_params=neq_p, energy_offset_kj=0.0
+        )
+    assert res_approx.method == "neq_crooks_bar"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res_exact_rev = run_neq_endstate_correction(
+            frames,
+            None,
+            mol,
+            ff,
+            model,
+            host_config=None,
+            neq_params=neq_p,
+            energy_offset_kj=0.0,
+            reverse_coords_nm=frames,
+        )
+    assert res_exact_rev.method == "neq_crooks_bar"
+    assert not any("reverse_coords_nm" in str(w.message) for w in caught)
+
+
+@pytest.mark.nocuda
+def test_hyff_backend_falls_back_on_compiled_engine_limit():
+    from tmd.fe.hyff import HyFFBackend
+
+    class CompiledEngineProcessLimitError(RuntimeError):
+        pass
+
+    class _MockModel:
+        def create_engine(self, *args, **kwargs):
+            raise CompiledEngineProcessLimitError("compiled engine construction refused: per-process limit reached")
+
+    backend = HyFFBackend.__new__(HyFFBackend)
+    backend.model_name = "moderato"
+    backend.engine_mode = "auto"
+    backend.device = torch.device("cpu")
+    backend._model = _MockModel()
+    backend._fast_engines = {}
+    backend._fast_engine_disabled = False
+
+    pos = torch.tensor([[0.1, -0.2, 0.3], [-0.4, 0.5, -0.1]], dtype=torch.float32)
+    z = torch.tensor([6, 1], dtype=torch.int64)
+
+    with pytest.warns(RuntimeWarning, match="compiled-engine per-process limit"):
+        eng = backend._get_fast_engine(pos, z, total_charge=0, multiplicity=1)
+
+    assert eng is None
+    assert backend._fast_engine_disabled is True
+    # Subsequent calls short-circuit without retrying create_engine
+    assert backend._get_fast_engine(pos, z, total_charge=0, multiplicity=1) is None
+
+
+@pytest.mark.nocuda
+def test_rbfe_edge_and_graph_guards_and_unlabelled_ligands(tmp_path):
+    import importlib.util
+    import pickle
+    import types
+
+    from tmd.fe.hyff_reweighting import reweight_rbfe_edge_directory
+    from tmd.ff import Forcefield
+
+    mol_a = _embed_smiles("CC")
+    mol_a.SetProp("_Name", "lig_a")
+    mol_b = _embed_smiles("CCO")
+    mol_b.SetProp("_Name", "lig_b")
+
+    # 1. Edge directory guards: constrained dt > 2.5 fs and missing host_config.pkl
+    edge_dir = tmp_path / "lig_a_lig_b"
+    (edge_dir / "solvent").mkdir(parents=True)
+    (edge_dir / "complex").mkdir(parents=True)
+    w = Chem.SDWriter(str(edge_dir / "mols.sdf"))
+    w.write(mol_a)
+    w.write(mol_b)
+    w.close()
+    with open(edge_dir / "core.pkl", "wb") as fh:
+        pickle.dump(np.array([[0, 0], [1, 1]], dtype=np.int32), fh)
+    ff = Forcefield.load_from_file("smirnoff_2_0_0_sc.py")
+    (edge_dir / "ff.py").write_text(ff.serialize())
+    with open(edge_dir / "md_params.pkl", "wb") as fh:
+        pickle.dump(types.SimpleNamespace(dt=4.0e-3), fh)
+
+    mock_model = HyFFEnergyModel.from_torch_fn(
+        lambda pos, z, q, m: torch.zeros((pos.shape[0],), dtype=pos.dtype, device=pos.device),
+        name="zero",
+        device="cpu",
+    )
+
+    with pytest.raises(ValueError, match="constrained X-H bonds"):
+        reweight_rbfe_edge_directory(edge_dir, mock_model, mode="direct")
+
+    # Replace with unconstrained dt, verify missing host_config.pkl raises FileNotFoundError
+    with open(edge_dir / "md_params.pkl", "wb") as fh:
+        pickle.dump(types.SimpleNamespace(dt=1.5e-3), fh)
+    np.savez(edge_dir / "solvent" / "results.npz", pred_dg=1.0, pred_dg_err=0.1)
+    np.savez(edge_dir / "complex" / "results.npz", pred_dg=2.0, pred_dg_err=0.2)
+    with pytest.raises(FileNotFoundError, match="host_config.pkl"):
+        reweight_rbfe_edge_directory(edge_dir, mock_model, mode="direct")
+
+    # 2. Graph CLI: unlabelled (prospective) ligands + partial legs + NEQ cache scoping
+    script_path = __import__("pathlib").Path(__file__).resolve().parents[1] / "examples" / "reweight_rbfe_graph_hyff.py"
+    spec = importlib.util.spec_from_file_location("reweight_rbfe_graph_hyff", script_path)
+    assert spec is not None and spec.loader is not None
+    graph_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(graph_mod)
+
+    mols_by_name = {"lig_a": mol_a, "lig_b": mol_b}
+    edges_data = [
+        {"mol_a": "lig_a", "mol_b": "lig_b"},
+        {"mol_a": "lig_a", "mol_b": "lig_missing"},
+    ]
+    node_corrs = {
+        "lig_a": {
+            "solvent": {"dG_kj": 1.0, "dG_err_kj": 0.1, "energy_offset_kj": -100.0},
+            "complex": {"dG_kj": 2.0, "dG_err_kj": 0.1, "energy_offset_kj": -100.0},
+        },
+        "lig_b": {
+            "solvent": {"dG_kj": 3.0, "dG_err_kj": 0.1, "energy_offset_kj": -200.0},
+            "complex": {"dG_kj": 6.0, "dG_err_kj": 0.1, "energy_offset_kj": -200.0},
+        },
+    }
+    with pytest.warns(UserWarning, match="Skipping edge lig_a->lig_missing"):
+        edge_records = graph_mod.assemble_edge_records(
+            tmp_path, edges_data, node_corrs, mols_by_name, "kcal/mol experimental dG", "kcal/mol"
+        )
+    assert len(edge_records) == 1
+    assert edge_records[0]["exp_ddg_kcal"] is None
+    metrics_empty = graph_mod.compute_regression_metrics(np.array([]), np.array([]))
+    assert metrics_empty["n"] == 0 and np.isnan(metrics_empty["rmse_kcal"])
+
+    # Cache path must change when NEQ hyperparameters change
+    args_a = types.SimpleNamespace(
+        mode="neq",
+        model="mol-flash",
+        stage2_model=None,
+        temperature=300.0,
+        n_switches=30,
+        n_steps=1000,
+        dt_fs=1.0,
+        schedule="linear",
+        bidirectional=False,
+        seed=2025,
+    )
+    args_b = types.SimpleNamespace(**{**vars(args_a), "n_steps": 2000})
+    path_a, _ = graph_mod._cache_path_for_run(tmp_path, args_a)
+    path_b, _ = graph_mod._cache_path_for_run(tmp_path, args_b)
+    assert path_a != path_b
+
+
+def test_gpu_neq_nonconstant_stiffness_perturbation_exact_free_energy():
+    """GPU Tier 1B physics check with NON-CONSTANT ML forces through DLPackPotential_f32 + Context_f32.
+
+    Perturbs a diatomic molecule (OH-) from its classical MM bond (k0, r0) to a
+    softer ML harmonic bond (k1 = 0.25 * k0, r1 = r0 + 0.015 nm) + constant shift C.
+    Compares GPU Crooks BAR free energy against the exact 1D radial integral.
+    """
+    from scipy.integrate import quad
+
+    from tmd.fe.hyff import (
+        ANGSTROM_TO_NM,
+        EV_PER_ANGSTROM_TO_KJ_MOL_PER_NM,
+        build_ligand_intramolecular_mm_potentials,
+    )
+    from tmd.fe.hyff_reweighting import _has_cuda_custom_ops, run_neq_endstate_correction
+    from tmd.ff import Forcefield
+    from tmd.potentials import HarmonicBond
+
+    if not _has_cuda_custom_ops() or not torch.cuda.is_available():
+        pytest.skip("Requires Linux CUDA build of custom_ops and a CUDA-enabled PyTorch GPU")
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("[OH-]"))
+    rdDistGeom.EmbedMolecule(mol, randomSeed=42)
+    ff = Forcefield.load_from_file("smirnoff_2_0_0_sc.py")
+
+    lig_mm_bps = build_ligand_intramolecular_mm_potentials(mol, ff)
+    bond_bp = next(bp for bp in lig_mm_bps if isinstance(bp.potential, HarmonicBond))
+    k0 = float(bond_bp.params[0, 0])
+    r0 = float(bond_bp.params[0, 1])
+
+    # Non-constant ML potential: 0.25x softer bond + shifted equilibrium length + constant energy shift
+    k1 = 0.25 * k0
+    r1 = r0 + 0.015
+    c_shift_kj = 5.0
+
+    temperature = DEFAULT_TEMP
+    kT = BOLTZ * temperature
+    beta = 1.0 / kT
+
+    # Exact radial partition functions Z(k, r_eq) = int_0^inf r^2 exp(-0.5 * beta * k * (r - r_eq)^2) dr
+    def _radial_z(k_val: float, r_eq: float) -> float:
+        sigma = np.sqrt(kT / k_val)
+        lo = max(1e-6, r_eq - 10.0 * sigma)
+        hi = r_eq + 10.0 * sigma
+        val, _ = quad(lambda r: (r**2) * np.exp(-0.5 * beta * k_val * (r - r_eq) ** 2), lo, hi)
+        return float(val)
+
+    dG_exact_kj = c_shift_kj - kT * np.log(_radial_z(k1, r1) / _radial_z(k0, r0))
+
+    # Sample exact equilibrium coordinates for State 0 and State 1 by rejection sampling r^2 * Gaussian
+    rng = np.random.default_rng(2026)
+
+    def _sample_diatomic(k_val: float, r_eq: float, n: int) -> np.ndarray:
+        sigma = np.sqrt(kT / k_val)
+        r_max = r_eq + 6.0 * sigma
+        radii = []
+        while len(radii) < n:
+            r_prop = rng.normal(r_eq, sigma, size=4 * n)
+            r_prop = r_prop[(r_prop > 1e-4) & (r_prop < r_max)]
+            u_acc = rng.uniform(0.0, r_max**2, size=len(r_prop))
+            radii.extend(r_prop[u_acc < r_prop**2].tolist())
+        r_arr = np.asarray(radii[:n], dtype=np.float64)
+        dirs = rng.normal(size=(n, 3))
+        dirs /= np.linalg.norm(dirs, axis=-1, keepdims=True)
+        coords = np.zeros((n, 2, 3), dtype=np.float64)
+        coords[:, 0, :] = -0.5 * r_arr[:, None] * dirs
+        coords[:, 1, :] = +0.5 * r_arr[:, None] * dirs
+        return coords
+
+    n_switches = 64
+    fwd_coords = _sample_diatomic(k0, r0, n_switches)
+    rev_coords = _sample_diatomic(k1, r1, n_switches)
+
+    class _StiffBondBackend:
+        def energy_and_forces_ev(self, pos_ang, z, total_charge, multiplicity, compute_forces=True):
+            # pos_ang: (B, 2, 3) on CUDA
+            pos_nm = pos_ang.to(torch.float64) * ANGSTROM_TO_NM
+            diff = pos_nm[:, 1, :] - pos_nm[:, 0, :]
+            dist = torch.linalg.norm(diff, dim=-1)
+            u_kj = c_shift_kj + 0.5 * k1 * (dist - r1) ** 2
+            e_ev = u_kj / EV_TO_KJ_MOL
+            if not compute_forces:
+                return e_ev, None
+            # dU/dr = k1 * (r - r1); force on atom 1 is -dU/dr * (diff / r)
+            unit = diff / dist.unsqueeze(-1).clamp_min(1e-12)
+            f1_kj_nm = -(k1 * (dist - r1)).unsqueeze(-1) * unit
+            f_kj_nm = torch.stack([-f1_kj_nm, f1_kj_nm], dim=1)
+            f_ev_ang = (f_kj_nm / EV_PER_ANGSTROM_TO_KJ_MOL_PER_NM).to(pos_ang.dtype)
+            return e_ev, f_ev_ang
+
+    ml_model = HyFFEnergyModel(_StiffBondBackend(), name="stiff_bond_gpu", device="cuda")
+    neq_p = NEQSwitchingParams(
+        n_switches=n_switches,
+        n_steps=200,
+        dt=0.5e-3,
+        friction=5.0,
+        temperature=temperature,
+        schedule="linear",
+        bidirectional=True,
+        use_barostat=False,
+        use_gpu=True,
+        seed=77,
+    )
+    res = run_neq_endstate_correction(
+        coords_nm=fwd_coords,
+        boxes_nm=None,
+        mol=mol,
+        ff=ff,
+        hyff_model=ml_model,
+        host_config=None,
+        neq_params=neq_p,
+        energy_offset_kj=0.0,
+        reverse_coords_nm=rev_coords,
+    )
+
+    assert res.method == "neq_crooks_bar"
+    assert res.is_reliable
+    assert abs(res.dG_kj - dG_exact_kj) < max(3.5 * res.dG_err_kj, 0.35), (
+        f"GPU NEQ BAR dG={res.dG_kj:.3f} +- {res.dG_err_kj:.3f} kJ/mol vs exact {dG_exact_kj:.3f} kJ/mol"
+    )

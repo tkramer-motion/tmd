@@ -35,14 +35,18 @@ from tmd.fe.hyff_reweighting import NEQSwitchingParams, reweight_rbfe_edge_direc
 
 def main() -> None:
     parser = ArgumentParser(description="Apply HyFF end-state reweighting (Tier 1A/1B) to an RBFE edge directory")
-    parser.add_argument("--edge_dir", type=Path, required=True, help="RBFE edge directory containing solvent/ and complex/")
+    parser.add_argument(
+        "--edge_dir", type=Path, required=True, help="RBFE edge directory containing solvent/ and complex/"
+    )
     parser.add_argument(
         "--mode",
         choices=["direct", "neq", "two_stage"],
         default="neq",
         help="Reweighting mode: direct (Tier 1A), neq (Tier 1B), or two_stage (NEQ -> Stage 2 reweight)",
     )
-    parser.add_argument("--model", default="moderato", help="Primary HyFF model name (e.g. mol-flash, moderato, mol-pro)")
+    parser.add_argument(
+        "--model", default="moderato", help="Primary HyFF model name (e.g. mol-flash, moderato, mol-pro)"
+    )
     parser.add_argument(
         "--stage2_model",
         default=None,

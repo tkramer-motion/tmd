@@ -28,7 +28,8 @@ Provides:
     corrections with exact cancellation of per-molecule reference offsets.
 """
 
-from dataclasses import dataclass, field
+import warnings
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
 import numpy as np
@@ -216,9 +217,24 @@ class ReweightingResult:
 
     @property
     def is_reliable(self) -> bool:
-        """Heuristic overlap check: ``ESS >= 30`` and ``psis_k < 0.7`` (or BAR with overlap)."""
+        """Heuristic overlap check across all reweighting / NEQ methods.
+
+        * ``neq_crooks_bar``: finite BAR stderr < 2 kcal/mol and overlapping
+          forward/reverse work distributions (when reverse works are present).
+        * ``neq_crooks_bar_two_stage``: satisfies BOTH BAR reliability AND
+          Stage 2 single-step overlap (``ess >= 30`` and ``psis_k < 0.7``).
+        * Direct / Jarzynski EXP: ``ess >= 30`` and ``psis_k < 0.7``.
+        """
         if self.method in ("neq_crooks_bar", "neq_crooks_bar_two_stage"):
-            return bool(np.isfinite(self.dG_err_kj) and self.dG_err_kj < 2.0 * KCAL_TO_KJ)
+            bar_ok = bool(np.isfinite(self.dG_err_kj) and self.dG_err_kj < 2.0 * KCAL_TO_KJ)
+            if bar_ok and self.reverse_delta_u is not None and self.reverse_delta_u.size > 0:
+                # Forward works W_F and negated reverse works -W_R must overlap
+                neg_rev = -self.reverse_delta_u
+                bar_ok = bool(np.min(self.delta_u) <= np.max(neg_rev) and np.min(neg_rev) <= np.max(self.delta_u))
+            if self.method == "neq_crooks_bar":
+                return bar_ok
+            k_ok = np.isnan(self.psis_k) or self.psis_k < 0.7
+            return bool(bar_ok and self.ess >= 30.0 and k_ok)
         k_ok = np.isnan(self.psis_k) or self.psis_k < 0.7
         return bool(self.ess >= 30.0 and k_ok)
 
@@ -264,6 +280,25 @@ def make_switching_schedule(n_steps: int, schedule: Literal["linear", "cosine"] 
         raise ValueError(f"Unknown schedule: {schedule}")
 
 
+def _estimate_block_size(series: NDArray[np.float64]) -> int:
+    """Estimate statistical inefficiency ``g = 1 + 2 * sum rho_k`` (positive lags) for block bootstrap."""
+    n = series.size
+    if n < 10:
+        return 1
+    centered = series - np.mean(series)
+    var = float(np.dot(centered, centered)) / n
+    if var <= 1e-15:
+        return 1
+    max_lag = min(n // 4, 100)
+    g = 1.0
+    for lag in range(1, max_lag + 1):
+        ac = float(np.dot(centered[:-lag], centered[lag:])) / ((n - lag) * var)
+        if ac <= 0.0:
+            break
+        g += 2.0 * ac
+    return max(1, min(int(np.ceil(g)), max(1, n // 4)))
+
+
 def estimate_direct_reweighting(
     delta_u: NDArray[np.floating],
     temperature: float = DEFAULT_TEMP,
@@ -271,8 +306,14 @@ def estimate_direct_reweighting(
     seed: int = 2025,
     energy_offset_kj: float = 0.0,
     method: str = "direct_exp",
+    block_bootstrap: bool = False,
 ) -> ReweightingResult:
-    """Compute one-sided EXP free energy estimate, bootstrap error, Kish ESS, and PSIS ``k_hat``."""
+    """Compute one-sided EXP free energy estimate, bootstrap error, Kish ESS, and PSIS ``k_hat``.
+
+    When ``block_bootstrap=True`` (recommended for correlated MD trajectory frames),
+    uses moving-block bootstrap with block length estimated from the autocorrelation
+    of ``delta_u``.
+    """
     arr = np.asarray(delta_u, dtype=np.float64).reshape(-1)
     if arr.size == 0:
         raise ValueError("delta_u must be non-empty")
@@ -285,9 +326,18 @@ def estimate_direct_reweighting(
     rng = np.random.default_rng(seed)
     boot_dfs = np.empty(n_bootstrap, dtype=np.float64)
     n = arr.size
-    for i in range(n_bootstrap):
-        sample = arr[rng.integers(0, n, size=n)]
-        boot_dfs[i] = one_sided_exp_np(sample)
+    block_size = _estimate_block_size(arr) if block_bootstrap else 1
+    if block_size <= 1 or block_size >= n:
+        for i in range(n_bootstrap):
+            sample = arr[rng.integers(0, n, size=n)]
+            boot_dfs[i] = one_sided_exp_np(sample)
+    else:
+        n_blocks = int(np.ceil(n / block_size))
+        max_start = n - block_size + 1
+        for i in range(n_bootstrap):
+            starts = rng.integers(0, max_start, size=n_blocks)
+            sample = np.concatenate([arr[s : s + block_size] for s in starts])[:n]
+            boot_dfs[i] = one_sided_exp_np(sample)
 
     df_err = float(np.std(boot_dfs, ddof=1)) if n_bootstrap > 1 else 0.0
 
@@ -381,13 +431,14 @@ def reweight_endstate_frames(
         Indices of ``mol``'s real atoms inside ``coords_nm`` (strips host & dummy atoms).
         If ``None``, assumes ``coords_nm`` contains only ``mol``'s atoms in RDKit order.
     """
-    arr = np.asarray(coords_nm, dtype=np.float64)
+    # Slice ligand atoms BEFORE upcasting to float64 to avoid copying full host trajectories
+    arr = np.asarray(coords_nm)
     if arr.ndim == 2:
         arr = arr[None, :, :]
     if real_atom_idxs is not None:
-        lig_coords = arr[:, np.asarray(real_atom_idxs, dtype=np.int32), :]
+        lig_coords = np.asarray(arr[:, np.asarray(real_atom_idxs, dtype=np.int32), :], dtype=np.float64)
     else:
-        lig_coords = arr
+        lig_coords = np.asarray(arr, dtype=np.float64)
 
     bond_idxs = get_mol_bond_indices(mol)
     lig_coords_unwrapped = unwrap_molecule_coords(lig_coords, bond_idxs, boxes_nm)
@@ -411,6 +462,7 @@ def reweight_endstate_frames(
         seed=seed,
         energy_offset_kj=energy_offset_kj,
         method="direct_exp",
+        block_bootstrap=True,
     )
 
 
@@ -418,9 +470,11 @@ def _select_switch_frames(
     coords_nm: NDArray[np.floating],
     boxes_nm: Optional[NDArray[np.floating]],
     n_switches: int,
+    n_host_atoms: int = 0,
+    real_atom_idxs: Optional[NDArray[np.int32]] = None,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Select ``n_switches`` evenly spaced starting frames from a trajectory."""
-    arr = np.asarray(coords_nm, dtype=np.float64)
+    """Select ``n_switches`` evenly spaced starting frames, slicing before upcasting to float64."""
+    arr = np.asarray(coords_nm)
     if arr.ndim == 2:
         arr = arr[None, :, :]
     n_avail = arr.shape[0]
@@ -429,15 +483,26 @@ def _select_switch_frames(
     else:
         # Cycle evenly if user requests more switches than stored frames (different velocity seeds)
         idxs = np.arange(n_switches, dtype=np.int64) % n_avail
-    sel_coords = arr[idxs]
+
+    if real_atom_idxs is not None:
+        real_idxs = np.asarray(real_atom_idxs, dtype=np.int32)
+        if n_host_atoms == 0:
+            sel_coords = np.asarray(arr[idxs][:, real_idxs, :], dtype=np.float64)
+        else:
+            host_slice = np.asarray(arr[idxs][:, :n_host_atoms, :], dtype=np.float64)
+            lig_slice = np.asarray(arr[idxs][:, real_idxs, :], dtype=np.float64)
+            sel_coords = np.concatenate([host_slice, lig_slice], axis=1)
+    else:
+        sel_coords = np.asarray(arr[idxs], dtype=np.float64)
+
     if boxes_nm is None:
         sel_boxes = np.broadcast_to(np.eye(3, dtype=np.float64) * 10.0, (n_switches, 3, 3)).copy()
     else:
-        b_arr = np.asarray(boxes_nm, dtype=np.float64)
+        b_arr = np.asarray(boxes_nm)
         if b_arr.ndim == 2:
-            sel_boxes = np.broadcast_to(b_arr[None, :, :], (n_switches, 3, 3)).copy()
+            sel_boxes = np.broadcast_to(np.asarray(b_arr, dtype=np.float64)[None, :, :], (n_switches, 3, 3)).copy()
         else:
-            sel_boxes = b_arr[idxs]
+            sel_boxes = np.asarray(b_arr[idxs], dtype=np.float64)
     return sel_coords, sel_boxes
 
 
@@ -451,17 +516,6 @@ def _sample_maxwell_boltzmann_velocities(
     return rng.normal(0.0, 1.0, size=(len(masses), 3)) * sigma
 
 
-def _strip_dummy_atoms_from_frame(
-    frame_nm: NDArray[np.float64],
-    n_host_atoms: int,
-    real_ligand_idxs: NDArray[np.int32],
-) -> NDArray[np.float64]:
-    """Build dummy-atom-free ``[host..., real_ligand...]`` coordinate array."""
-    if n_host_atoms == 0:
-        return frame_nm[real_ligand_idxs].copy()
-    return np.concatenate([frame_nm[:n_host_atoms], frame_nm[real_ligand_idxs]], axis=0)
-
-
 def _run_neq_switches_gpu(
     mlmm_sys: EndpointMLMMSystem,
     start_coords: NDArray[np.float64],
@@ -471,7 +525,12 @@ def _run_neq_switches_gpu(
     rng: np.random.Generator,
     sample_interval: Optional[int] = None,
     sample_start_step: int = 0,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64], Optional[tuple[NDArray[np.float64], NDArray[np.float64]]]]:
+) -> tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    Optional[tuple[NDArray[np.float64], NDArray[np.float64]]],
+]:
     """Run Tier 1B NEQ switches natively on GPU via ``Context_f32`` + ``DLPackPotential_f32``."""
     from tmd.lib import LangevinIntegrator, custom_ops
     from tmd.md.barostat.utils import get_bond_list, get_group_indices
@@ -524,8 +583,8 @@ def _run_neq_switches_gpu(
             25,
             all_bps_gpu,
             int(rng.integers(0, 2**31 - 1)),
-            False,
-            0.01,
+            True,
+            0.0,
         )
         movers.append(baro)
 
@@ -547,9 +606,7 @@ def _run_neq_switches_gpu(
 
     def _set_lambda(lam_val: float) -> None:
         mm_scale = 1.0 - lam_val
-        for bp_py, base_p, bp_gpu in zip(
-            mlmm_sys.ligand_mm_potentials, mlmm_sys.ligand_mm_base_params, lig_mm_bps_gpu
-        ):
+        for bp_py, base_p, bp_gpu in zip(mlmm_sys.ligand_mm_potentials, mlmm_sys.ligand_mm_base_params, lig_mm_bps_gpu):
             scaled = scale_mm_intramolecular_params(bp_py.potential, base_p, mm_scale).astype(np.float32)
             bp_gpu.set_params(scaled)
         hyff_bp_gpu.set_params(np.array([lam_val], dtype=np.float32))
@@ -597,9 +654,7 @@ def _run_neq_switches_gpu(
         final_boxes[s_idx] = np.asarray(ctxt.get_box(), dtype=np.float64)
 
     extra_samples = (
-        (np.stack(collected_lig_coords, axis=0), np.stack(collected_boxes, axis=0))
-        if collected_lig_coords
-        else None
+        (np.stack(collected_lig_coords, axis=0), np.stack(collected_boxes, axis=0)) if collected_lig_coords else None
     )
     return works, final_coords, final_boxes, extra_samples
 
@@ -638,8 +693,6 @@ def run_neq_switches_cpu(
     works = np.zeros(n_switches, dtype=np.float64)
     final_coords = np.empty_like(start_coords, dtype=np.float64)
     final_boxes = np.empty_like(start_boxes, dtype=np.float64)
-    collected_lig_coords: list[NDArray[np.float64]] = []
-    collected_boxes: list[NDArray[np.float64]] = []
 
     for s_idx in range(n_switches):
         x = np.array(start_coords[s_idx], dtype=np.float64, copy=True)
@@ -708,6 +761,8 @@ def run_neq_endstate_correction(
     stage2_model: Optional[HyFFEnergyModel] = None,
     stage2_energy_offset_kj: Optional[float] = None,
     n_bootstrap: int = 200,
+    reverse_coords_nm: Optional[NDArray[np.floating]] = None,
+    reverse_boxes_nm: Optional[NDArray[np.floating]] = None,
 ) -> ReweightingResult:
     """Tier 1B: Nonequilibrium switching ``MM -> HyFF`` end-state correction.
 
@@ -716,28 +771,23 @@ def run_neq_endstate_correction(
 
     Supports:
       * **Unidirectional Jarzynski EXP** (default, ``bidirectional=False``)
-      * **Bidirectional Crooks BAR** (``bidirectional=True``)
+      * **Bidirectional Crooks BAR** (``bidirectional=True``). For strictly
+        unbiased Crooks BAR on multi-basin ligands, supply equilibrium samples
+        at ``lambda_ml = 1`` via ``reverse_coords_nm`` / ``reverse_boxes_nm``;
+        otherwise reverse switches are initialized after ``reverse_eq_steps``
+        at ``lambda_ml = 1`` from forward end-frames (with a warning).
       * **Two-Stage Protocol** (``stage2_model`` provided): switches
         ``MM --(NEQ)--> hyff_model`` (e.g. ``mol-flash``/``moderato``) and
-        reweights final switched configurations to ``stage2_model`` (e.g.
-        ``mol-pro``) using the exact path-ensemble identity:
-        ``W_{0->2} = W_{0->1} + beta * (U_2(x_T) - U_1(x_T))``.
+        reweights to ``stage2_model`` (e.g. ``mol-pro``).
     """
-    arr = np.asarray(coords_nm, dtype=np.float64)
-    if arr.ndim == 2:
-        arr = arr[None, :, :]
-
     n_host = 0 if host_config is None else int(len(host_config.masses))
-    if real_atom_idxs is not None:
-        real_idxs = np.asarray(real_atom_idxs, dtype=np.int32)
-        stripped = np.stack(
-            [_strip_dummy_atoms_from_frame(arr[i], n_host, real_idxs) for i in range(arr.shape[0])],
-            axis=0,
-        )
-    else:
-        stripped = arr
-
-    start_coords, start_boxes = _select_switch_frames(stripped, boxes_nm, neq_params.n_switches)
+    start_coords, start_boxes = _select_switch_frames(
+        coords_nm,
+        boxes_nm,
+        neq_params.n_switches,
+        n_host_atoms=n_host,
+        real_atom_idxs=real_atom_idxs,
+    )
 
     # Unwrap ligand coordinates in starting frames before ML/MM switching
     bond_idxs = get_mol_bond_indices(mol)
@@ -854,22 +904,43 @@ def run_neq_endstate_correction(
             method="neq_jarzynski_exp",
         )
 
-    # Bidirectional Crooks BAR: equilibrate at lambda_ml = 1 starting from switched end-frames,
-    # then run reverse switches lambda_ml: 1 -> 0.
-    rev_init_x = final_coords.copy()
-    rev_init_box = final_boxes.copy()
+    # Bidirectional Crooks BAR: prefer caller-supplied equilibrium samples at lambda_ml = 1;
+    # otherwise equilibrate forward end-frames for reverse_eq_steps (with an explicit warning).
     eq_stage2_samples: Optional[tuple[NDArray[np.float64], NDArray[np.float64]]] = None
-    if neq_params.reverse_eq_steps > 0:
-        const_one_sched = np.ones(neq_params.reverse_eq_steps + 1, dtype=np.float64)
-        sample_every = neq_params.reverse_steps_between_frames if stage2_model is not None else None
-        sample_from = neq_params.reverse_eq_steps // 2
-        _, rev_init_x, rev_init_box, eq_stage2_samples = _run_direction(
-            rev_init_x,
-            rev_init_box,
-            const_one_sched,
-            sample_interval=sample_every,
-            sample_start_step=sample_from,
+    if reverse_coords_nm is not None:
+        rev_init_x, rev_init_box = _select_switch_frames(
+            reverse_coords_nm,
+            reverse_boxes_nm if reverse_boxes_nm is not None else boxes_nm,
+            neq_params.n_switches,
+            n_host_atoms=n_host,
+            real_atom_idxs=real_atom_idxs,
         )
+        for i in range(rev_init_x.shape[0]):
+            rev_init_x[i, n_host:, :] = unwrap_molecule_coords(
+                rev_init_x[i, n_host:, :], bond_idxs, None if host_config is None else rev_init_box[i]
+            )
+    else:
+        eq_ps = neq_params.reverse_eq_steps * neq_params.dt
+        warnings.warn(
+            f"Bidirectional NEQ is initializing reverse switches from forward end-frames after "
+            f"{eq_ps:.2f} ps at lambda_ml=1 rather than an independent lambda_ml=1 equilibrium ensemble. "
+            "Slow conformational barriers may bias BAR and underestimate uncertainty; pass "
+            "`reverse_coords_nm` from an equilibrated lambda_ml=1 trajectory for strictly unbiased Crooks BAR.",
+            UserWarning,
+        )
+        rev_init_x = final_coords.copy()
+        rev_init_box = final_boxes.copy()
+        if neq_params.reverse_eq_steps > 0:
+            const_one_sched = np.ones(neq_params.reverse_eq_steps + 1, dtype=np.float64)
+            sample_every = neq_params.reverse_steps_between_frames if stage2_model is not None else None
+            sample_from = neq_params.reverse_eq_steps // 2
+            _, rev_init_x, rev_init_box, eq_stage2_samples = _run_direction(
+                rev_init_x,
+                rev_init_box,
+                const_one_sched,
+                sample_interval=sample_every,
+                sample_start_step=sample_from,
+            )
 
     lambdas_rev = lambdas_fwd[::-1].copy()
     w_rev, _, _, _ = _run_direction(rev_init_x, rev_init_box, lambdas_rev)
@@ -897,9 +968,7 @@ def run_neq_endstate_correction(
             raw_lig_coords, raw_boxes = eq_stage2_samples
             eq_lig_coords = np.stack(
                 [
-                    unwrap_molecule_coords(
-                        raw_lig_coords[i], bond_idxs, None if host_config is None else raw_boxes[i]
-                    )
+                    unwrap_molecule_coords(raw_lig_coords[i], bond_idxs, None if host_config is None else raw_boxes[i])
                     for i in range(raw_lig_coords.shape[0])
                 ],
                 axis=0,
@@ -937,7 +1006,7 @@ def run_neq_endstate_correction(
             ess_fraction=stage2_res.ess_fraction,
             psis_k=stage2_res.psis_k,
             delta_u_std=float(np.std(w_fwd)),
-            n_samples=len(w_fwd),
+            n_samples=stage2_res.n_samples,
             energy_offset_kj=stage2_energy_offset_kj,
             method="neq_crooks_bar_two_stage",
             delta_u=w_fwd,
@@ -992,9 +1061,7 @@ class RBFEHyFFCorrectionResult:
 
     @property
     def all_endpoints_reliable(self) -> bool:
-        return all(
-            ep.is_reliable for ep in (self.solvent_a, self.solvent_b, self.complex_a, self.complex_b)
-        )
+        return all(ep.is_reliable for ep in (self.solvent_a, self.solvent_b, self.complex_a, self.complex_b))
 
 
 def combine_rbfe_hyff_corrections(
@@ -1081,6 +1148,21 @@ def reweight_rbfe_edge_directory(
     if mode == "two_stage" and stage2_model is None:
         raise ValueError("mode='two_stage' requires stage2_model")
 
+    # Guard against constrained production MD (dt > 2.5 fs uses rigid X-H constraints in TMD)
+    md_params_path = edge_path / "md_params.pkl"
+    if md_params_path.is_file():
+        with open(md_params_path, "rb") as fh:
+            md_params = pickle.load(fh)
+        if getattr(md_params, "dt", 0.0) > 2.5e-3:
+            raise ValueError(
+                f"Edge {edge_path} was simulated with constrained X-H bonds (dt={md_params.dt * 1e3:.2f} fs > 2.5 fs), "
+                "which is incompatible with unconstrained HyFF end-state reweighting/NEQ."
+            )
+
+    # Ensure NEQ temperature matches the requested temperature parameter
+    if not np.isclose(neq_params.temperature, temperature):
+        neq_params = replace(neq_params, temperature=temperature)
+
     # Shared per-molecule reference offsets so solvent and complex use identical offsets
     ref_offset_a = hyff_model.compute_reference_offset_kj(mol_a)
     ref_offset_b = hyff_model.compute_reference_offset_kj(mol_b)
@@ -1095,7 +1177,14 @@ def reweight_rbfe_edge_directory(
 
         host_config_path = leg_path / "host_config.pkl"
         host_config = None
-        if host_config_path.is_file():
+        if leg_name != "vacuum":
+            if not host_config_path.is_file():
+                raise FileNotFoundError(
+                    f"Missing required host_config.pkl for non-vacuum leg {leg_name!r} at {host_config_path}"
+                )
+            with open(host_config_path, "rb") as fh:
+                host_config = pickle.load(fh)
+        elif host_config_path.is_file():
             with open(host_config_path, "rb") as fh:
                 host_config = pickle.load(fh)
 

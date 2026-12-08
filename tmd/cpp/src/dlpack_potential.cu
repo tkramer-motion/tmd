@@ -124,7 +124,8 @@ void __global__ k_scatter_add_du_dx(const int batches, const int N, const int M,
 
   const int atom_idx = use_subset ? d_atom_idxs[m] : m;
   const int dst_idx = (b * N + atom_idx) * 3 + d;
-  atomicAdd(d_du_dx + dst_idx, FLOAT_TO_FIXED_BONDED<RealType>(d_sub_du_dx[idx]));
+  atomicAdd(d_du_dx + dst_idx,
+            FLOAT_TO_FIXED_BONDED<RealType>(d_sub_du_dx[idx]));
 }
 
 template <typename RealType>
@@ -138,14 +139,16 @@ void __global__ k_add_du_dp(const int P,
   atomicAdd(d_du_dp + idx, FLOAT_TO_FIXED<RealType>(d_sub_du_dp[idx]));
 }
 
-void __global__ k_add_energy(const int batches,
-                             const double *__restrict__ d_sub_u,
-                             __int128 *__restrict__ d_u) {
+void __global__ k_write_energy(const int batches,
+                               const double *__restrict__ d_sub_u,
+                               __int128 *__restrict__ d_u) {
   const int b = blockIdx.x * blockDim.x + threadIdx.x;
   if (b >= batches) {
     return;
   }
-  d_u[b] += FLOAT_TO_FIXED_ENERGY<double>(d_sub_u[b]);
+  // Overwrite (do not +=): single-system MonteCarloBarostat does not zero
+  // d_u_buffer_ between moves, matching EnergyAccumulator::sum_device.
+  d_u[b] = FLOAT_TO_FIXED_ENERGY<double>(d_sub_u[b]);
 }
 
 } // namespace
@@ -179,14 +182,13 @@ DLPackPotential<RealType>::DLPackPotential(const int num_systems,
     seen.reserve(h_atom_idxs_.size());
     for (const int idx : h_atom_idxs_) {
       if (idx < 0 || idx >= num_atoms_) {
-        throw std::runtime_error(
-            "DLPackPotential: atom index out of bounds: " +
-            std::to_string(idx) + " for num_atoms=" +
-            std::to_string(num_atoms_));
+        throw std::runtime_error("DLPackPotential: atom index out of bounds: " +
+                                 std::to_string(idx) + " for num_atoms=" +
+                                 std::to_string(num_atoms_));
       }
       if (!seen.insert(idx).second) {
-        throw std::runtime_error(
-            "DLPackPotential: duplicate atom index: " + std::to_string(idx));
+        throw std::runtime_error("DLPackPotential: duplicate atom index: " +
+                                 std::to_string(idx));
       }
     }
     d_atom_idxs_.realloc(h_atom_idxs_.size());
@@ -211,8 +213,8 @@ void DLPackPotential<RealType>::execute_device(
     unsigned long long *d_du_dp, __int128 *d_u, cudaStream_t stream) {
   if (N != num_atoms_) {
     throw std::runtime_error("DLPackPotential::execute_device(): expected N=" +
-                             std::to_string(num_atoms_) + ", got N=" +
-                             std::to_string(N));
+                             std::to_string(num_atoms_) +
+                             ", got N=" + std::to_string(N));
   }
   if (batches < 1) {
     throw std::runtime_error(
@@ -265,8 +267,8 @@ void DLPackPotential<RealType>::execute_device(
     if (d_sub_du_dp_.length < p_elems) {
       d_sub_du_dp_.realloc(p_elems);
     }
-    gpuErrchk(
-        cudaMemsetAsync(d_sub_du_dp_.data, 0, p_elems * sizeof(RealType), stream));
+    gpuErrchk(cudaMemsetAsync(d_sub_du_dp_.data, 0, p_elems * sizeof(RealType),
+                              stream));
     du_dp_ptr = d_sub_du_dp_.data;
   }
 
@@ -287,10 +289,9 @@ void DLPackPotential<RealType>::execute_device(
       x_ptr, device_id_,
       {static_cast<int64_t>(batches), static_cast<int64_t>(M), 3});
   DLManagedTensor *p_dl =
-      p_ptr != nullptr
-          ? make_dl_managed_tensor<RealType>(p_ptr, device_id_,
-                                             {static_cast<int64_t>(P)})
-          : nullptr;
+      p_ptr != nullptr ? make_dl_managed_tensor<RealType>(
+                             p_ptr, device_id_, {static_cast<int64_t>(P)})
+                       : nullptr;
   DLManagedTensor *box_dl = make_dl_managed_tensor<RealType>(
       box_ptr, device_id_, {static_cast<int64_t>(batches), 3, 3});
   DLManagedTensor *du_dx_dl =
@@ -305,10 +306,9 @@ void DLPackPotential<RealType>::execute_device(
                                              {static_cast<int64_t>(P)})
           : nullptr;
   DLManagedTensor *u_dl =
-      u_ptr != nullptr
-          ? make_dl_managed_tensor<double>(u_ptr, device_id_,
-                                           {static_cast<int64_t>(batches)})
-          : nullptr;
+      u_ptr != nullptr ? make_dl_managed_tensor<double>(
+                             u_ptr, device_id_, {static_cast<int64_t>(batches)})
+                       : nullptr;
 
   const auto stream_ptr = reinterpret_cast<std::uintptr_t>(stream);
   callback_(x_dl, p_dl, box_dl, du_dx_dl, du_dp_dl, u_dl, stream_ptr);
@@ -317,8 +317,8 @@ void DLPackPotential<RealType>::execute_device(
   if (d_du_dx != nullptr) {
     const int blocks = ceil_divide(static_cast<int>(coord_elems), tpb);
     k_scatter_add_du_dx<RealType><<<blocks, tpb, 0, stream>>>(
-        batches, N, M, use_subset_,
-        use_subset_ ? d_atom_idxs_.data : nullptr, d_sub_du_dx_.data, d_du_dx);
+        batches, N, M, use_subset_, use_subset_ ? d_atom_idxs_.data : nullptr,
+        d_sub_du_dx_.data, d_du_dx);
     gpuErrchk(cudaPeekAtLastError());
   }
 
@@ -331,7 +331,7 @@ void DLPackPotential<RealType>::execute_device(
 
   if (d_u != nullptr) {
     const int blocks = ceil_divide(batches, tpb);
-    k_add_energy<<<blocks, tpb, 0, stream>>>(batches, d_sub_u_.data, d_u);
+    k_write_energy<<<blocks, tpb, 0, stream>>>(batches, d_sub_u_.data, d_u);
     gpuErrchk(cudaPeekAtLastError());
   }
 }

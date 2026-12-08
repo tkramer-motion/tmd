@@ -3118,9 +3118,8 @@ void declare_dlpack_potential(py::module &m, const char *typestr) {
                                 u_cap, stream_ptr);
                  };
 
-             return new DLPackPotential<RealType>(num_systems, num_atoms,
-                                                  vec_atom_idxs,
-                                                  std::move(cpp_cb));
+             return new DLPackPotential<RealType>(
+                 num_systems, num_atoms, vec_atom_idxs, std::move(cpp_cb));
            }),
            py::arg("num_systems"), py::arg("num_atoms"), py::arg("atom_idxs"),
            py::arg("callback"))
