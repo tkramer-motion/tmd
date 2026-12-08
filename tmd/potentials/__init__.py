@@ -41,6 +41,7 @@ from .potentials import (
     SummedPotential,
     make_summed_potential,
 )
+from .torch_potential import TorchPotential, make_dlpack_callback
 
 __all__ = [
     "BoundGpuImplWrapper_f32",
@@ -66,5 +67,7 @@ __all__ = [
     "PeriodicTorsion",
     "Potential",
     "SummedPotential",
+    "TorchPotential",
+    "make_dlpack_callback",
     "make_summed_potential",
 ]

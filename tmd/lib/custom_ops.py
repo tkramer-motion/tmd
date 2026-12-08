@@ -41,6 +41,14 @@ class Potential_f64:
     pass
 
 
+class DLPackPotential_f32(Potential_f32):
+    pass
+
+
+class DLPackPotential_f64(Potential_f64):
+    pass
+
+
 class BoundPotential_f32:
     pass
 
