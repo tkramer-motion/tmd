@@ -52,19 +52,30 @@ def main() -> None:
         default=None,
         help="Optional Stage 2 HyFF model name for two_stage mode (e.g. mol-pro, largo)",
     )
+    parser.add_argument(
+        "--long_range", default=None, help="Optional HyFF long_range mode (e.g. 'native' or 'auto' for largo)"
+    )
     parser.add_argument("--device", default=None, help="PyTorch device (default: cuda if available else cpu)")
     parser.add_argument("--n_switches", type=int, default=100, help="Number of NEQ switches per endpoint")
     parser.add_argument("--n_steps", type=int, default=2000, help="Number of MD steps per NEQ switch")
-    parser.add_argument("--dt_fs", type=float, default=1.0, help="NEQ timestep in femtoseconds")
-    parser.add_argument("--schedule", choices=["linear", "cosine"], default="linear", help="NEQ lambda schedule")
+    parser.add_argument("--dt_fs", type=float, default=1.5, help="NEQ timestep in femtoseconds")
+    parser.add_argument("--schedule", choices=["linear", "cosine"], default="cosine", help="NEQ lambda schedule")
     parser.add_argument("--bidirectional", action="store_true", help="Run bidirectional NEQ + Crooks BAR")
+    parser.add_argument("--no_hmr", action="store_true", help="Disable Hydrogen Mass Repartitioning during NEQ")
+    parser.add_argument("--no_barostat", action="store_true", help="Disable MonteCarloBarostat during NEQ")
+    parser.add_argument("--stage2_neq_steps", type=int, default=150, help="Adaptive Stage-2 NEQ steps on ESS collapse")
+    parser.add_argument(
+        "--no_stage2_adaptive_neq", action="store_true", help="Disable adaptive Stage-2 NEQ fallback on low ESS"
+    )
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMP, help="Temperature in Kelvin")
     parser.add_argument("--seed", type=int, default=2025, help="Random seed")
     args = parser.parse_args()
 
-    hyff_model = HyFFEnergyModel.from_hyff(args.model, device=args.device)
+    hyff_model = HyFFEnergyModel.from_hyff(args.model, device=args.device, long_range=args.long_range)
     stage2_model = (
-        HyFFEnergyModel.from_hyff(args.stage2_model, device=args.device) if args.stage2_model is not None else None
+        HyFFEnergyModel.from_hyff(args.stage2_model, device=args.device, long_range=args.long_range)
+        if args.stage2_model is not None
+        else None
     )
 
     neq_params = NEQSwitchingParams(
@@ -75,6 +86,10 @@ def main() -> None:
         schedule=args.schedule,
         seed=args.seed,
         bidirectional=args.bidirectional,
+        use_hmr=not args.no_hmr,
+        use_barostat=not args.no_barostat,
+        stage2_adaptive_neq=not args.no_stage2_adaptive_neq,
+        stage2_neq_steps=args.stage2_neq_steps,
     )
 
     result = reweight_rbfe_edge_directory(

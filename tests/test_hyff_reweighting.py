@@ -750,3 +750,136 @@ def test_gpu_neq_nonconstant_stiffness_perturbation_exact_free_energy():
     assert abs(res.dG_kj - dG_exact_kj) < max(3.5 * res.dG_err_kj, 0.35), (
         f"GPU NEQ BAR dG={res.dG_kj:.3f} +- {res.dG_err_kj:.3f} kJ/mol vs exact {dG_exact_kj:.3f} kJ/mol"
     )
+
+
+@pytest.mark.nocuda
+def test_torch_potential_unwrap_pbc_in_force_fn():
+    mol = _embed_smiles("CCO")
+    conf_nm = np.asarray(mol.GetConformer(0).GetPositions(), dtype=np.float64) * 0.1
+    box = np.diag([3.0, 3.0, 3.0])
+
+    # Pairwise distance energy depends on intact internal geometry
+    def _pair_ev(pos_ang, z, charge, mult):
+        diffs = pos_ang[:, :, None, :] - pos_ang[:, None, :, :]
+        return 0.01 * torch.sum(diffs**2, dim=(-1, -2, -3))
+
+    model = HyFFEnergyModel.from_torch_fn(_pair_ev, name="pair_pbc", device="cpu")
+    pot = model.make_torch_potential(num_atoms=mol.GetNumAtoms(), mol=mol, energy_offset_kj=0.0, unwrap_pbc=True)
+
+    wrapped = conf_nm.copy()
+    wrapped[1::2, 0] += 3.0
+    wrapped[2::3, 1] -= 3.0
+
+    du_dx_ref, _, u_ref = pot.execute_host(conf_nm, np.array([1.0]), box, True, False, True)
+    du_dx_wrap, _, u_wrap = pot.execute_host(wrapped, np.array([1.0]), box, True, False, True)
+    assert du_dx_ref is not None and du_dx_wrap is not None and u_ref is not None and u_wrap is not None
+    np.testing.assert_allclose(u_wrap, u_ref, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(du_dx_wrap, du_dx_ref, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.nocuda
+def test_apply_node_corrections_to_mle_exact_propagation():
+    import importlib.util
+    from pathlib import Path
+
+    from tmd.constants import KCAL_TO_KJ
+
+    script_path = Path(__file__).resolve().parents[1] / "examples" / "reweight_rbfe_graph_hyff.py"
+    spec = importlib.util.spec_from_file_location("reweight_rbfe_graph_hyff", script_path)
+    assert spec is not None and spec.loader is not None
+    graph_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(graph_mod)
+
+    mle_mm = {
+        "lig_a": {"pred_dg": -9.0, "pred_dg_err": 0.10, "exp_dg": -9.5},
+        "lig_b": {"pred_dg": -10.5, "pred_dg_err": 0.12, "exp_dg": -10.0},
+    }
+    node_corrs = {
+        "lig_a": {
+            "solvent": {"dG_kj": 1.0 * KCAL_TO_KJ, "dG_err_kj": 0.30 * KCAL_TO_KJ, "energy_offset_kj": -500.0},
+            "complex": {"dG_kj": 2.0 * KCAL_TO_KJ, "dG_err_kj": 0.40 * KCAL_TO_KJ, "energy_offset_kj": -500.0},
+        },
+        "lig_b": {
+            "solvent": {"dG_kj": 0.0, "dG_err_kj": 0.10 * KCAL_TO_KJ, "energy_offset_kj": -800.0},
+            "complex": {"dG_kj": -0.5 * KCAL_TO_KJ, "dG_err_kj": 0.10 * KCAL_TO_KJ, "energy_offset_kj": -800.0},
+        },
+    }
+    # corr_a = +1.0 kcal/mol (err = 0.50), corr_b = -0.5 kcal/mol (err = hypot(0.1, 0.1))
+    mle_hyff = graph_mod.apply_node_corrections_to_mle(mle_mm, node_corrs)
+    ddg_mm = mle_mm["lig_b"]["pred_dg"] - mle_mm["lig_a"]["pred_dg"]
+    ddg_hyff = mle_hyff["lig_b"]["pred_dg"] - mle_hyff["lig_a"]["pred_dg"]
+    np.testing.assert_allclose(ddg_hyff, ddg_mm + (-0.5 - 1.0), atol=1e-12)
+    np.testing.assert_allclose(mle_hyff["lig_a"]["pred_dg_err"], np.hypot(0.10, 0.50), atol=1e-12)
+    np.testing.assert_allclose(mle_hyff["lig_b"]["pred_dg_err"], np.hypot(0.12, np.hypot(0.10, 0.10)), atol=1e-12)
+    # Mean alignment to experimental values
+    mean_pred = np.mean([mle_hyff["lig_a"]["pred_dg"], mle_hyff["lig_b"]["pred_dg"]])
+    mean_exp = np.mean([-9.5, -10.0])
+    np.testing.assert_allclose(mean_pred, mean_exp, atol=1e-12)
+
+
+@pytest.mark.nocuda
+def test_pooled_neq_and_adaptive_stage2_neq_fallback():
+    from tmd.fe.hyff_reweighting import run_pooled_neq_endstate_correction
+    from tmd.ff import Forcefield
+
+    mol = _embed_smiles("C")
+    ff = Forcefield.load_from_file("smirnoff_2_0_0_sc.py")
+    conf_nm = np.asarray(mol.GetConformer(0).GetPositions(), dtype=np.float64) * 0.1
+    rng = np.random.default_rng(123)
+    src1 = conf_nm[None, :, :] + rng.normal(scale=0.005, size=(6, mol.GetNumAtoms(), 3))
+    src2 = conf_nm[None, :, :] + rng.normal(scale=0.005, size=(6, mol.GetNumAtoms(), 3))
+
+    # Stage 1 and Stage 2 differ strongly enough to trigger Stage-2 ESS collapse (< 30)
+    # and exercise adaptive Stage-2 NEQ fallback across 2 pooled sources.
+    def _ml1(pos_ang, z, q, m):
+        return 0.05 * torch.sum(pos_ang**2, dim=(-1, -2))
+
+    def _ml2(pos_ang, z, q, m):
+        return 0.25 * torch.sum((pos_ang - 0.35) ** 2, dim=(-1, -2))
+
+    m1 = HyFFEnergyModel.from_torch_fn(_ml1, name="ml1", device="cpu")
+    m2 = HyFFEnergyModel.from_torch_fn(_ml2, name="ml2", device="cpu")
+    neq_p = NEQSwitchingParams(
+        n_switches=6,
+        n_steps=10,
+        dt=1.0e-3,
+        schedule="cosine",
+        use_hmr=True,
+        use_gpu=False,
+        stage2_adaptive_neq=True,
+        stage2_neq_steps=12,
+        stage2_ess_threshold=30.0,
+    )
+    res = run_pooled_neq_endstate_correction(
+        sources=[(src1, None, None, None), (src2, None, None, None)],
+        mol=mol,
+        ff=ff,
+        hyff_model=m1,
+        neq_params=neq_p,
+        energy_offset_kj=0.0,
+        stage2_model=m2,
+        stage2_energy_offset_kj=0.0,
+    )
+    assert res.n_samples == 6
+    assert np.isfinite(res.dG_kj) and np.isfinite(res.dG_err_kj)
+    assert res.method in ("neq_two_stage_exp", "neq_two_stage_neq_exp")
+
+
+@pytest.mark.nocuda
+def test_build_endpoint_mlmm_includes_chiral_atom_not_chiral_bond():
+    from tmd.fe.hyff import build_endpoint_mlmm_system
+    from tmd.ff import Forcefield
+    from tmd.potentials import ChiralAtomRestraint, ChiralBondRestraint
+
+    # Chiral amide/urea molecule has both tetrahedral stereocenter and rotatable amide bond
+    mol = _embed_smiles("C[C@H](F)NC(=O)NC")
+    ff = Forcefield.load_from_file("smirnoff_2_0_0_sc.py")
+    mock_model = HyFFEnergyModel.from_torch_fn(
+        lambda pos, z, q, m: torch.zeros((pos.shape[0],), dtype=pos.dtype, device=pos.device),
+        name="zero",
+        device="cpu",
+    )
+    mlmm_sys = build_endpoint_mlmm_system(mol, ff, mock_model, host_config=None, energy_offset_kj=0.0)
+    pot_types = [type(bp.potential) for bp in mlmm_sys.host_potentials]
+    assert ChiralAtomRestraint in pot_types
+    assert ChiralBondRestraint not in pot_types

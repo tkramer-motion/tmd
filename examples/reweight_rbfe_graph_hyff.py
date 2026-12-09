@@ -48,7 +48,7 @@ from tmd.fe.hyff import HyFFEnergyModel, get_endstate_real_atom_idxs
 from tmd.fe.hyff_reweighting import (
     NEQSwitchingParams,
     reweight_endstate_frames,
-    run_neq_endstate_correction,
+    run_pooled_neq_endstate_correction,
 )
 from tmd.fe.mle import infer_node_vals_and_errs_networkx
 from tmd.fe.utils import get_mol_experimental_value, read_sdf_mols_by_name
@@ -83,17 +83,24 @@ def _build_cache_metadata(args: Any) -> dict[str, Any]:
         "mode": args.mode,
         "model": args.model,
         "stage2_model": args.stage2_model if args.mode == "two_stage" else None,
+        "long_range": getattr(args, "long_range", None),
         "temperature": float(args.temperature),
     }
     if args.mode != "direct":
         meta.update(
             {
                 "n_switches": int(args.n_switches),
+                "solvent_switch_multiplier": float(getattr(args, "solvent_switch_multiplier", 1.0)),
                 "n_steps": int(args.n_steps),
                 "dt_fs": float(args.dt_fs),
                 "schedule": str(args.schedule),
                 "bidirectional": bool(args.bidirectional),
+                "use_hmr": bool(not getattr(args, "no_hmr", False)),
+                "use_barostat": bool(not getattr(args, "no_barostat", False)),
+                "stage2_adaptive_neq": bool(not getattr(args, "no_stage2_adaptive_neq", False)),
+                "stage2_neq_steps": int(getattr(args, "stage2_neq_steps", 150)),
                 "seed": int(args.seed),
+                "pooled_edges": True,
             }
         )
     return meta
@@ -273,6 +280,50 @@ def assemble_edge_records(
     return edge_records
 
 
+def apply_node_corrections_to_mle(
+    mle_mm: dict[str, dict[str, Optional[float]]],
+    node_corrs: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Optional[float]]]:
+    """Apply zero-hysteresis per-node HyFF corrections directly to classical MLE node estimates.
+
+    Because ``ddG_corr(A -> B) = corr(B) - corr(A)`` is an exact difference of node
+    potentials, solving MLE on the classical MM graph first and adding ``corr(i)``
+    at the node level preserves exact classical cycle-closure edge weights and
+    avoids artificially underestimating node errors from double-counting correlated
+    node corrections across incident edges.
+    """
+    raw: dict[str, tuple[float, float, Optional[float]]] = {}
+    for name, mm_data in mle_mm.items():
+        corrs = node_corrs.get(name, {})
+        if "complex" not in corrs or "solvent" not in corrs:
+            continue
+        mm_dg = mm_data["pred_dg"]
+        mm_err = mm_data["pred_dg_err"]
+        assert mm_dg is not None and mm_err is not None
+        c = corrs["complex"]
+        s = corrs["solvent"]
+        corr_kcal = ((c["dG_kj"] + c["energy_offset_kj"]) - (s["dG_kj"] + s["energy_offset_kj"])) / KCAL_TO_KJ
+        corr_err_kcal = float(np.hypot(c["dG_err_kj"], s["dG_err_kj"])) / KCAL_TO_KJ
+        raw[name] = (
+            float(mm_dg + corr_kcal),
+            float(np.hypot(mm_err, corr_err_kcal)),
+            mm_data["exp_dg"],
+        )
+
+    # Align the single arbitrary additive reference offset over labelled nodes
+    diffs = [exp_dg - pred_dg for pred_dg, _, exp_dg in raw.values() if exp_dg is not None]
+    offset = float(np.mean(diffs)) if diffs else 0.0
+
+    return {
+        name: {
+            "pred_dg": pred_dg + offset,
+            "pred_dg_err": pred_err,
+            "exp_dg": exp_dg,
+        }
+        for name, (pred_dg, pred_err, exp_dg) in raw.items()
+    }
+
+
 def main() -> None:
     parser = ArgumentParser(description="Per-node pooled HyFF End-State Reweighting for an RBFE graph directory")
     parser.add_argument("--graph_dir", type=Path, required=True, help="Output directory from run_rbfe_graph.py")
@@ -284,16 +335,34 @@ def main() -> None:
     )
     parser.add_argument("--model", default="mol-flash", help="Primary HyFF model name (e.g. mol-flash, moderato)")
     parser.add_argument("--stage2_model", default="mol-pro", help="Stage 2 HyFF model name for two_stage mode")
+    parser.add_argument(
+        "--long_range", default=None, help="Optional HyFF long_range mode (e.g. 'native' or 'auto' for largo)"
+    )
     parser.add_argument("--device", default=None, help="PyTorch device")
     parser.add_argument("--n_switches", type=int, default=30, help="NEQ switches per (ligand, leg) endpoint")
+    parser.add_argument(
+        "--solvent_switch_multiplier",
+        type=float,
+        default=1.0,
+        help="Multiplier for solvent-leg n_switches (e.g. 1.5-2.0 to reduce solvent work variance)",
+    )
     parser.add_argument("--n_steps", type=int, default=1000, help="MD steps per NEQ switch")
-    parser.add_argument("--dt_fs", type=float, default=1.0, help="NEQ timestep in femtoseconds")
-    parser.add_argument("--schedule", choices=["linear", "cosine"], default="linear", help="NEQ lambda schedule")
+    parser.add_argument(
+        "--dt_fs", type=float, default=1.5, help="NEQ timestep in femtoseconds (safe up to 2 fs w/ HMR)"
+    )
+    parser.add_argument("--schedule", choices=["linear", "cosine"], default="cosine", help="NEQ lambda schedule")
     parser.add_argument("--bidirectional", action="store_true", help="Bidirectional NEQ + Crooks BAR")
+    parser.add_argument("--no_hmr", action="store_true", help="Disable Hydrogen Mass Repartitioning during NEQ")
+    parser.add_argument("--no_barostat", action="store_true", help="Disable MonteCarloBarostat during NEQ")
+    parser.add_argument("--stage2_neq_steps", type=int, default=150, help="Adaptive Stage-2 NEQ steps on ESS collapse")
+    parser.add_argument(
+        "--no_stage2_adaptive_neq", action="store_true", help="Disable adaptive Stage-2 NEQ fallback on low ESS"
+    )
     parser.add_argument("--temperature", type=float, default=DEFAULT_TEMP, help="Temperature in Kelvin")
     parser.add_argument("--seed", type=int, default=2025, help="Random seed")
     parser.add_argument("--experimental_field", default="kcal/mol experimental dG", help="SDF experimental dG property")
     parser.add_argument("--experimental_units", default="kcal/mol", choices=["kcal/mol", "kJ/mol", "uM", "nM"])
+    parser.add_argument("--output_tag", default="", help="Optional suffix appended to CSV/JSON output filenames")
     parser.add_argument("--force_overwrite", action="store_true", help="Ignore cached per-node corrections")
     args = parser.parse_args()
 
@@ -321,21 +390,11 @@ def main() -> None:
                 stacklevel=2,
             )
 
-    hyff_model = HyFFEnergyModel.from_hyff(args.model, device=args.device)
+    hyff_model = HyFFEnergyModel.from_hyff(args.model, device=args.device, long_range=args.long_range)
     stage2_model = (
-        HyFFEnergyModel.from_hyff(args.stage2_model, device=args.device)
+        HyFFEnergyModel.from_hyff(args.stage2_model, device=args.device, long_range=args.long_range)
         if (args.mode == "two_stage" and args.stage2_model)
         else None
-    )
-
-    neq_params = NEQSwitchingParams(
-        n_switches=args.n_switches,
-        n_steps=args.n_steps,
-        dt=args.dt_fs * 1e-3,
-        temperature=args.temperature,
-        schedule=args.schedule,
-        seed=args.seed,
-        bidirectional=args.bidirectional,
     )
 
     lig_names = sorted(node_sources.keys())
@@ -362,7 +421,7 @@ def main() -> None:
                 )
                 continue
 
-            # Use the incident edge's trajectory and host_config (for direct mode, pool ligand coords across all incident edges!)
+            # Pool frames/switches across ALL incident HREX edges for this (ligand, leg) node
             t0 = time.perf_counter()
             if args.mode == "direct":
                 pooled_lig_coords = []
@@ -398,31 +457,48 @@ def main() -> None:
                     energy_offset_kj=ref_offset,
                 )
             else:
-                # For NEQ (requires consistent host_config atom count), pick the first incident edge
-                edge_dir, lamb, name_a, name_b = sources[0]
-                _check_unconstrained_md_params(edge_dir / "md_params.pkl")
-                leg_dir = edge_dir / leg
-                with open(edge_dir / "core.pkl", "rb") as fh:
-                    core = pickle.load(fh)
-                with open(leg_dir / "host_config.pkl", "rb") as fh:
-                    hc = pickle.load(fh)
-                traj_file = "lambda0_traj.npz" if np.isclose(lamb, 0.0) else "lambda1_traj.npz"
-                traj = np.load(leg_dir / traj_file)
-                coords, boxes = traj["coords"], traj["boxes"]
-                n_host = int(len(hc.masses))
-                lig_idxs = np.arange(n_host, coords.shape[1], dtype=np.int32)
-                real_mol, real_idxs = get_endstate_real_atom_idxs(
-                    mols_by_name[name_a], mols_by_name[name_b], core, lamb, lig_idxs
+                leg_n_switches = (
+                    max(1, int(round(args.n_switches * args.solvent_switch_multiplier)))
+                    if leg == "solvent"
+                    else args.n_switches
                 )
-                res = run_neq_endstate_correction(
-                    coords_nm=coords,
-                    boxes_nm=boxes,
-                    mol=real_mol,
+                leg_neq_params = NEQSwitchingParams(
+                    n_switches=leg_n_switches,
+                    n_steps=args.n_steps,
+                    dt=args.dt_fs * 1e-3,
+                    temperature=args.temperature,
+                    schedule=args.schedule,
+                    seed=args.seed,
+                    bidirectional=args.bidirectional,
+                    use_hmr=not args.no_hmr,
+                    use_barostat=not args.no_barostat,
+                    stage2_adaptive_neq=not args.no_stage2_adaptive_neq,
+                    stage2_neq_steps=args.stage2_neq_steps,
+                )
+                pooled_neq_sources = []
+                for edge_dir, lamb, name_a, name_b in sources:
+                    _check_unconstrained_md_params(edge_dir / "md_params.pkl")
+                    leg_dir = edge_dir / leg
+                    with open(edge_dir / "core.pkl", "rb") as fh:
+                        core = pickle.load(fh)
+                    with open(leg_dir / "host_config.pkl", "rb") as fh:
+                        hc = pickle.load(fh)
+                    traj_file = "lambda0_traj.npz" if np.isclose(lamb, 0.0) else "lambda1_traj.npz"
+                    traj = np.load(leg_dir / traj_file)
+                    coords, boxes = traj["coords"], traj["boxes"]
+                    n_host = int(len(hc.masses))
+                    lig_idxs = np.arange(n_host, coords.shape[1], dtype=np.int32)
+                    _, real_idxs = get_endstate_real_atom_idxs(
+                        mols_by_name[name_a], mols_by_name[name_b], core, lamb, lig_idxs
+                    )
+                    pooled_neq_sources.append((coords, boxes, hc, real_idxs))
+
+                res = run_pooled_neq_endstate_correction(
+                    sources=pooled_neq_sources,
+                    mol=mol,
                     ff=ff,
                     hyff_model=hyff_model,
-                    host_config=hc,
-                    real_atom_idxs=real_idxs,
-                    neq_params=neq_params,
+                    neq_params=leg_neq_params,
                     energy_offset_kj=ref_offset,
                     stage2_model=stage2_model,
                     stage2_energy_offset_kj=s2_offset,
@@ -468,18 +544,11 @@ def main() -> None:
     edge_mm_metrics = compute_regression_metrics(mm_ddg, exp_ddg)
     edge_hyff_metrics = compute_regression_metrics(hyff_ddg, exp_ddg)
 
-    # MLE node-level metrics (classical vs HyFF)
+    # Exact node-level MLE: solve MLE on classical MM edges, then add zero-hysteresis node corrections
     mle_mm = _run_mle_on_edges(
         edge_records, mols_by_name, "mm_ddg_kcal", "mm_ddg_err_kcal", args.experimental_field, args.experimental_units
     )
-    mle_hyff = _run_mle_on_edges(
-        edge_records,
-        mols_by_name,
-        "hyff_ddg_kcal",
-        "hyff_ddg_err_kcal",
-        args.experimental_field,
-        args.experimental_units,
-    )
+    mle_hyff = apply_node_corrections_to_mle(mle_mm, node_corrs)
     common_nodes = sorted(set(mle_mm.keys()) & set(mle_hyff.keys()))
     labelled_nodes = [n for n in common_nodes if mle_mm[n]["exp_dg"] is not None]
     node_exp = np.array([mle_mm[n]["exp_dg"] for n in labelled_nodes], dtype=np.float64)
@@ -489,7 +558,8 @@ def main() -> None:
     node_hyff_metrics = compute_regression_metrics(node_hyff, node_exp)
 
     # Write CSVs and JSON summary
-    tag = f"{args.mode}_{args.model}_{args.stage2_model or 'none'}"
+    suffix = f"_{args.output_tag}" if args.output_tag else ""
+    tag = f"{args.mode}_{args.model}_{args.stage2_model or 'none'}{suffix}"
     edge_csv = graph_dir / f"ddg_comparison_{tag}.csv"
     with open(edge_csv, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(edge_records[0].keys()))

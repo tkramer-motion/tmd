@@ -29,6 +29,7 @@ Provides:
 """
 
 import warnings
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Literal, Optional
 
@@ -248,13 +249,18 @@ class NEQSwitchingParams:
     dt: float = 1.0e-3  # ps (1 fs)
     friction: float = 1.0  # ps^-1
     temperature: float = DEFAULT_TEMP
-    schedule: Literal["linear", "cosine"] = "linear"
+    schedule: Literal["linear", "cosine"] = "cosine"
     seed: int = 2025
     bidirectional: bool = False
     reverse_eq_steps: int = 2000
     reverse_steps_between_frames: int = 200
     use_barostat: bool = False
     use_gpu: Optional[bool] = None
+    use_hmr: bool = True
+    stage2_adaptive_neq: bool = True
+    stage2_neq_steps: int = 150
+    stage2_ess_threshold: float = 30.0
+    stage2_psis_k_threshold: float = 0.7
 
     def __post_init__(self) -> None:
         if self.n_switches < 1:
@@ -267,6 +273,8 @@ class NEQSwitchingParams:
             raise ValueError(f"temperature must be > 0, got {self.temperature}")
         if self.schedule not in ("linear", "cosine"):
             raise ValueError(f"Unknown schedule: {self.schedule}")
+        if self.stage2_neq_steps < 1:
+            raise ValueError(f"stage2_neq_steps must be >= 1, got {self.stage2_neq_steps}")
 
 
 def make_switching_schedule(n_steps: int, schedule: Literal["linear", "cosine"] = "linear") -> NDArray[np.float64]:
@@ -531,32 +539,33 @@ def _run_neq_switches_gpu(
     NDArray[np.float64],
     Optional[tuple[NDArray[np.float64], NDArray[np.float64]]],
 ]:
-    """Run Tier 1B NEQ switches natively on GPU via ``Context_f32`` + ``DLPackPotential_f32``."""
+    """Run Tier 1B NEQ switches natively on GPU via ``Context_f32`` + ``DLPackPotential_f32``.
+
+    Captures the unscaled HyFF energy and unwrapped ligand coordinates directly
+    from the ``DLPackPotential`` force callback inside ``Context_f32.step()``,
+    eliminating duplicate HyFF evaluations and per-step host-atom downloads,
+    and guaranteeing bit-exact consistency between dynamics and protocol work.
+    """
     from tmd.lib import LangevinIntegrator, custom_ops
     from tmd.md.barostat.utils import get_bond_list, get_group_indices
-    from tmd.potentials import HarmonicBond
+    from tmd.potentials import HarmonicBond, make_summed_potential
 
     n_switches = start_coords.shape[0]
     n_steps = len(lambdas) - 1
     beta = 1.0 / (BOLTZ * float(params.temperature))
+    dlams = np.diff(lambdas)
+    is_switching = bool(np.any(dlams != 0.0))
 
     # Build GPU bound potentials once and reuse across all switches
     host_bps_gpu = [bp.to_gpu(np.float32).bound_impl for bp in mlmm_sys.host_potentials]
     lig_mm_bps_gpu = [bp.to_gpu(np.float32).bound_impl for bp in mlmm_sys.ligand_mm_potentials]
     hyff_bp_gpu = mlmm_sys.hyff_potential.bind(np.array([lambdas[0]], dtype=np.float32)).to_gpu(np.float32).bound_impl
 
-    # Standalone float64 ligand-only potentials (M atoms instead of N) for fast,
-    # accurate protocol-work energy differences without transferring host coords.
-    from tmd.potentials import make_summed_potential
-
+    # Standalone float64 ligand-only MM potential (M atoms) for batched work evaluation
     lig_mm_summed_u = make_summed_potential(mlmm_sys.ligand_only_mm_potentials).to_gpu(np.float64).bound_impl
-    hyff_lig_u = (
-        mlmm_sys.ligand_only_hyff_potential.bind(np.array([1.0], dtype=np.float64)).to_gpu(np.float64).bound_impl
-    )
     large_box = np.eye(3, dtype=np.float64) * 100.0
     lig_idxs = mlmm_sys.ligand_idxs
-    bond_idxs = mlmm_sys.bond_idxs_for_unwrapping
-    has_host = len(mlmm_sys.host_potentials) > 0
+    has_host = mlmm_sys.num_atoms > len(lig_idxs)
 
     all_bps_gpu = host_bps_gpu + lig_mm_bps_gpu + [hyff_bp_gpu]
 
@@ -569,7 +578,7 @@ def _run_neq_switches_gpu(
     ).impl()
 
     movers = []
-    if params.use_barostat and len(mlmm_sys.host_potentials) > 0:
+    if params.use_barostat and has_host:
         bond_lists = []
         for bp in mlmm_sys.host_potentials + mlmm_sys.ligand_mm_potentials:
             if isinstance(bp.potential, HarmonicBond):
@@ -611,52 +620,194 @@ def _run_neq_switches_gpu(
             bp_gpu.set_params(scaled)
         hyff_bp_gpu.set_params(np.array([lam_val], dtype=np.float32))
 
-    def _delta_u_kj(x_f64: NDArray[np.float64], box_f64: NDArray[np.float64]) -> float:
-        x_lig = x_f64[lig_idxs]
-        if has_host:
-            x_lig = unwrap_molecule_coords(x_lig, bond_idxs, box_f64)
-        x_lig_c = np.ascontiguousarray(x_lig, dtype=np.float64)
-        _, u_mm = lig_mm_summed_u.execute(x_lig_c, large_box, compute_du_dx=False, compute_u=True)
-        _, u_hyff = hyff_lig_u.execute(x_lig_c, large_box, compute_du_dx=False, compute_u=True)
-        return float(np.asarray(u_hyff).item()) - float(np.asarray(u_mm).item())
+    try:
+        for s_idx in range(n_switches):
+            _set_lambda(float(lambdas[0]))
+            v0 = _sample_maxwell_boltzmann_velocities(mlmm_sys.masses, params.temperature, rng).astype(np.float32)
+            ctxt.set_x_t(np.ascontiguousarray(start_coords[s_idx], dtype=np.float32))
+            ctxt.set_v_t(np.ascontiguousarray(v0, dtype=np.float32))
+            ctxt.set_box(np.ascontiguousarray(start_boxes[s_idx], dtype=np.float32))
 
-    for s_idx in range(n_switches):
-        _set_lambda(float(lambdas[0]))
-        v0 = _sample_maxwell_boltzmann_velocities(mlmm_sys.masses, params.temperature, rng).astype(np.float32)
-        ctxt.set_x_t(np.ascontiguousarray(start_coords[s_idx], dtype=np.float32))
-        ctxt.set_v_t(np.ascontiguousarray(v0, dtype=np.float32))
-        ctxt.set_box(np.ascontiguousarray(start_boxes[s_idx], dtype=np.float32))
+            step_u_hyff: list[float] = []
+            step_x_lig: list[NDArray[np.float64]] = []
+            step_dlams: list[float] = []
+            cur_dlam_ref = [0.0]
 
-        w_acc = 0.0
-        ctxt.initialize()
-        for t in range(n_steps):
-            dlam = float(lambdas[t + 1] - lambdas[t])
-            if dlam != 0.0:
-                x_cur = np.asarray(ctxt.get_x_t(), dtype=np.float64)
-                box_cur = np.asarray(ctxt.get_box(), dtype=np.float64)
-                w_acc += beta * dlam * _delta_u_kj(x_cur, box_cur)
-                _set_lambda(float(lambdas[t + 1]))
-            ctxt.step()
-            if (
-                sample_interval is not None
-                and sample_interval > 0
-                and (t + 1) >= sample_start_step
-                and (t + 1 - sample_start_step) % sample_interval == 0
-            ):
-                x_snap = np.asarray(ctxt.get_x_t(), dtype=np.float64)
-                box_snap = np.asarray(ctxt.get_box(), dtype=np.float64)
-                collected_lig_coords.append(x_snap[lig_idxs].copy())
-                collected_boxes.append(box_snap.copy())
-        ctxt.finalize()
+            if is_switching:
 
-        works[s_idx] = w_acc
-        final_coords[s_idx] = np.asarray(ctxt.get_x_t(), dtype=np.float64)
-        final_boxes[s_idx] = np.asarray(ctxt.get_box(), dtype=np.float64)
+                def _record_step(u_shifted_t: Any, x_eval_t: Any) -> None:
+                    dlam_val = cur_dlam_ref[0]
+                    if dlam_val != 0.0:
+                        step_u_hyff.append(float(u_shifted_t[0].detach().cpu().item()))
+                        step_x_lig.append(x_eval_t[0].detach().cpu().numpy().astype(np.float64))
+                        step_dlams.append(dlam_val)
+
+                mlmm_sys.hyff_step_observer["callback"] = _record_step
+            else:
+                mlmm_sys.hyff_step_observer["callback"] = None
+
+            ctxt.initialize()
+            for t in range(n_steps):
+                dlam = float(dlams[t])
+                cur_dlam_ref[0] = dlam
+                if dlam != 0.0:
+                    _set_lambda(float(lambdas[t + 1]))
+                ctxt.step()
+                if (
+                    sample_interval is not None
+                    and sample_interval > 0
+                    and (t + 1) >= sample_start_step
+                    and (t + 1 - sample_start_step) % sample_interval == 0
+                ):
+                    x_snap = np.asarray(ctxt.get_x_t(), dtype=np.float64)
+                    box_snap = np.asarray(ctxt.get_box(), dtype=np.float64)
+                    collected_lig_coords.append(x_snap[lig_idxs].copy())
+                    collected_boxes.append(box_snap.copy())
+            ctxt.finalize()
+
+            if step_x_lig:
+                x_lig_batch = np.ascontiguousarray(np.stack(step_x_lig, axis=0), dtype=np.float64)
+                boxes_batch = np.broadcast_to(large_box[None, :, :], (len(step_x_lig), 3, 3)).copy()
+                _, u_mm_batch = lig_mm_summed_u.execute_batch(
+                    x_lig_batch, boxes_batch, compute_du_dx=False, compute_u=True
+                )
+                du_kj = np.asarray(step_u_hyff, dtype=np.float64) - np.asarray(u_mm_batch, dtype=np.float64)
+                works[s_idx] = float(beta * np.dot(np.asarray(step_dlams, dtype=np.float64), du_kj))
+
+            final_coords[s_idx] = np.asarray(ctxt.get_x_t(), dtype=np.float64)
+            final_boxes[s_idx] = np.asarray(ctxt.get_box(), dtype=np.float64)
+    finally:
+        mlmm_sys.hyff_step_observer["callback"] = None
 
     extra_samples = (
         (np.stack(collected_lig_coords, axis=0), np.stack(collected_boxes, axis=0)) if collected_lig_coords else None
     )
     return works, final_coords, final_boxes, extra_samples
+
+
+def _run_stage2_neq_switches_gpu(
+    mlmm_sys: EndpointMLMMSystem,
+    stage2_model: HyFFEnergyModel,
+    stage2_energy_offset_kj: float,
+    start_coords: NDArray[np.float64],
+    start_boxes: NDArray[np.float64],
+    lambdas: NDArray[np.float64],
+    params: NEQSwitchingParams,
+    rng: np.random.Generator,
+) -> NDArray[np.float64]:
+    """Run short ML1 -> ML2 Stage-2 NEQ switches on GPU with zero duplicate ML calls."""
+    from tmd.lib import LangevinIntegrator, custom_ops
+    from tmd.md.barostat.utils import get_bond_list, get_group_indices
+    from tmd.potentials import HarmonicBond
+
+    n_switches = start_coords.shape[0]
+    n_steps = len(lambdas) - 1
+    beta = 1.0 / (BOLTZ * float(params.temperature))
+    dlams = np.diff(lambdas)
+    has_host = mlmm_sys.num_atoms > len(mlmm_sys.ligand_idxs)
+
+    s2_observer: dict[str, Any] = {}
+    stage2_pot = stage2_model.make_torch_potential(
+        num_atoms=mlmm_sys.num_atoms,
+        mol=mlmm_sys.mol,
+        atom_idxs=mlmm_sys.ligand_idxs,
+        energy_offset_kj=stage2_energy_offset_kj,
+        num_systems=1,
+        unwrap_pbc=has_host,
+        step_observer_holder=s2_observer,
+    )
+
+    host_bps_gpu = [bp.to_gpu(np.float32).bound_impl for bp in mlmm_sys.host_potentials]
+    hyff1_bp_gpu = (
+        mlmm_sys.hyff_potential.bind(np.array([1.0 - lambdas[0]], dtype=np.float32)).to_gpu(np.float32).bound_impl
+    )
+    hyff2_bp_gpu = stage2_pot.bind(np.array([lambdas[0]], dtype=np.float32)).to_gpu(np.float32).bound_impl
+    all_bps_gpu = [*host_bps_gpu, hyff1_bp_gpu, hyff2_bp_gpu]
+
+    intg = LangevinIntegrator(
+        params.temperature,
+        params.dt,
+        params.friction,
+        mlmm_sys.masses.astype(np.float32),
+        int(rng.integers(0, 2**31 - 1)),
+    ).impl()
+
+    movers = []
+    if params.use_barostat and has_host:
+        bond_lists = []
+        for bp in mlmm_sys.host_potentials + mlmm_sys.ligand_mm_potentials:
+            if isinstance(bp.potential, HarmonicBond):
+                bond_lists.extend(get_bond_list(bp.potential))
+        group_idxs = [list(map(int, g)) for g in get_group_indices(bond_lists, mlmm_sys.num_atoms)]
+        baro = custom_ops.MonteCarloBarostat_f32(
+            mlmm_sys.num_atoms,
+            DEFAULT_PRESSURE,
+            params.temperature,
+            group_idxs,
+            25,
+            all_bps_gpu,
+            int(rng.integers(0, 2**31 - 1)),
+            True,
+            0.0,
+        )
+        movers.append(baro)
+
+    v0_init = _sample_maxwell_boltzmann_velocities(mlmm_sys.masses, params.temperature, rng).astype(np.float32)
+    ctxt = custom_ops.Context_f32(
+        np.ascontiguousarray(start_coords[0], dtype=np.float32),
+        np.ascontiguousarray(v0_init, dtype=np.float32),
+        np.ascontiguousarray(start_boxes[0], dtype=np.float32),
+        intg,
+        all_bps_gpu,
+        movers=movers,
+    )
+
+    works = np.zeros(n_switches, dtype=np.float64)
+    try:
+        for s_idx in range(n_switches):
+            hyff1_bp_gpu.set_params(np.array([1.0 - lambdas[0]], dtype=np.float32))
+            hyff2_bp_gpu.set_params(np.array([lambdas[0]], dtype=np.float32))
+            v0 = _sample_maxwell_boltzmann_velocities(mlmm_sys.masses, params.temperature, rng).astype(np.float32)
+            ctxt.set_x_t(np.ascontiguousarray(start_coords[s_idx], dtype=np.float32))
+            ctxt.set_v_t(np.ascontiguousarray(v0, dtype=np.float32))
+            ctxt.set_box(np.ascontiguousarray(start_boxes[s_idx], dtype=np.float32))
+
+            u1_steps: list[float] = []
+            u2_steps: list[float] = []
+            step_dlams: list[float] = []
+            cur_dlam_ref = [0.0]
+
+            def _obs1(u_shifted_t: Any, _x: Any) -> None:
+                if cur_dlam_ref[0] != 0.0:
+                    u1_steps.append(float(u_shifted_t[0].detach().cpu().item()))
+                    step_dlams.append(cur_dlam_ref[0])
+
+            def _obs2(u_shifted_t: Any, _x: Any) -> None:
+                if cur_dlam_ref[0] != 0.0:
+                    u2_steps.append(float(u_shifted_t[0].detach().cpu().item()))
+
+            mlmm_sys.hyff_step_observer["callback"] = _obs1
+            s2_observer["callback"] = _obs2
+
+            ctxt.initialize()
+            for t in range(n_steps):
+                dlam = float(dlams[t])
+                cur_dlam_ref[0] = dlam
+                if dlam != 0.0:
+                    lam_next = float(lambdas[t + 1])
+                    hyff1_bp_gpu.set_params(np.array([1.0 - lam_next], dtype=np.float32))
+                    hyff2_bp_gpu.set_params(np.array([lam_next], dtype=np.float32))
+                ctxt.step()
+            ctxt.finalize()
+
+            if step_dlams:
+                du_kj = np.asarray(u2_steps, dtype=np.float64) - np.asarray(u1_steps, dtype=np.float64)
+                works[s_idx] = float(beta * np.dot(np.asarray(step_dlams, dtype=np.float64), du_kj))
+    finally:
+        mlmm_sys.hyff_step_observer["callback"] = None
+        s2_observer["callback"] = None
+
+    return works
 
 
 def run_neq_switches_cpu(
@@ -806,7 +957,7 @@ def run_neq_endstate_correction(
         hyff_model=hyff_model,
         host_config=host_config,
         energy_offset_kj=energy_offset_kj,
-        use_hmr=False,
+        use_hmr=neq_params.use_hmr,
         num_systems=1,
     )
 
@@ -866,6 +1017,65 @@ def run_neq_endstate_correction(
         )
         return w_out, fc_out, fb_out, None
 
+    def _run_stage2_neq(
+        init_x: NDArray[np.float64],
+        init_box: NDArray[np.float64],
+        s2_model: HyFFEnergyModel,
+        s2_offset: float,
+    ) -> NDArray[np.float64]:
+        s2_sched = make_switching_schedule(neq_params.stage2_neq_steps, neq_params.schedule)
+        if use_gpu:
+            return _run_stage2_neq_switches_gpu(
+                mlmm_sys,
+                s2_model,
+                s2_offset,
+                init_x,
+                init_box,
+                s2_sched,
+                neq_params,
+                rng,
+            )
+
+        s2_pot = s2_model.make_torch_potential(
+            num_atoms=mlmm_sys.num_atoms,
+            mol=mlmm_sys.mol,
+            atom_idxs=mlmm_sys.ligand_idxs,
+            energy_offset_kj=s2_offset,
+            num_systems=1,
+        )
+        eval_host = _make_jax_potentials_u_and_grad(mlmm_sys.host_potentials) if mlmm_sys.host_potentials else None
+
+        def _eval_ml1(x_np: NDArray[np.float64], box_np: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+            du_dx, _, u_val = mlmm_sys.hyff_potential.execute_host(
+                x_np, np.array([1.0], dtype=np.float64), box_np, True, False, True
+            )
+            assert du_dx is not None and u_val is not None
+            return float(u_val), du_dx
+
+        def _eval_ml2(x_np: NDArray[np.float64], box_np: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+            du_dx, _, u_val = s2_pot.execute_host(x_np, np.array([1.0], dtype=np.float64), box_np, True, False, True)
+            assert du_dx is not None and u_val is not None
+            return float(u_val), du_dx
+
+        w_s2, _, _ = run_neq_switches_cpu(
+            _eval_ml1,
+            _eval_ml2,
+            mlmm_sys.masses,
+            init_x,
+            init_box,
+            s2_sched,
+            neq_params,
+            rng,
+            eval_host_and_grad=eval_host,
+        )
+        return w_s2
+
+    def _stage2_needs_neq(s2_res: ReweightingResult) -> bool:
+        if not neq_params.stage2_adaptive_neq:
+            return False
+        k_bad = bool(np.isfinite(s2_res.psis_k) and s2_res.psis_k >= neq_params.stage2_psis_k_threshold)
+        return bool(s2_res.ess < neq_params.stage2_ess_threshold or k_bad)
+
     w_fwd, final_coords, final_boxes, _ = _run_direction(start_coords, start_boxes, lambdas_fwd)
 
     # Unidirectional two-stage path-ensemble identity (when bidirectional=False)
@@ -884,8 +1094,9 @@ def run_neq_endstate_correction(
         u1_kj = hyff_model.evaluate_batch_kj(final_lig_coords, mol, energy_offset_kj=energy_offset_kj)
         u2_kj = stage2_model.evaluate_batch_kj(final_lig_coords, mol, energy_offset_kj=stage2_energy_offset_kj)
         beta = 1.0 / (BOLTZ * float(neq_params.temperature))
-        w_combined = w_fwd + beta * (u2_kj - u1_kj)
-        return estimate_direct_reweighting(
+        du_s2 = beta * (u2_kj - u1_kj)
+        w_combined = w_fwd + du_s2
+        res_direct_s2 = estimate_direct_reweighting(
             w_combined,
             temperature=neq_params.temperature,
             n_bootstrap=n_bootstrap,
@@ -893,6 +1104,27 @@ def run_neq_endstate_correction(
             energy_offset_kj=stage2_energy_offset_kj,
             method="neq_two_stage_exp",
         )
+        s2_diag = estimate_direct_reweighting(
+            du_s2,
+            temperature=neq_params.temperature,
+            n_bootstrap=10,
+            seed=neq_params.seed + 11,
+            energy_offset_kj=stage2_energy_offset_kj,
+            method="stage2_exp",
+        )
+        if _stage2_needs_neq(s2_diag):
+            w_s2 = _run_stage2_neq(final_coords, final_boxes, stage2_model, stage2_energy_offset_kj)
+            res_neq_s2 = estimate_direct_reweighting(
+                w_fwd + w_s2,
+                temperature=neq_params.temperature,
+                n_bootstrap=n_bootstrap,
+                seed=neq_params.seed + 1,
+                energy_offset_kj=stage2_energy_offset_kj,
+                method="neq_two_stage_neq_exp",
+            )
+            if res_neq_s2.ess > res_direct_s2.ess:
+                return res_neq_s2
+        return res_direct_s2
 
     if not neq_params.bidirectional:
         return estimate_direct_reweighting(
@@ -962,7 +1194,7 @@ def run_neq_endstate_correction(
     stage1_err_kj = pessimistic_err * kT
 
     # Bidirectional Two-Stage: Stage 1 Crooks BAR (MM <-> fast HyFF) +
-    # Stage 2 direct EXP (fast HyFF -> accurate HyFF) on equilibrated lambda_ml=1 samples!
+    # Stage 2 direct EXP (with automatic short Stage-2 NEQ fallback if ESS collapses!)
     if stage2_model is not None:
         if eq_stage2_samples is not None:
             raw_lig_coords, raw_boxes = eq_stage2_samples
@@ -996,9 +1228,370 @@ def run_neq_endstate_correction(
             energy_offset_kj=stage2_energy_offset_kj,
             method="stage2_exp",
         )
+        if _stage2_needs_neq(stage2_res):
+            w_s2 = _run_stage2_neq(rev_init_x, rev_init_box, stage2_model, stage2_energy_offset_kj)
+            stage2_neq_res = estimate_direct_reweighting(
+                w_s2,
+                temperature=neq_params.temperature,
+                n_bootstrap=n_bootstrap,
+                seed=neq_params.seed + 4,
+                energy_offset_kj=stage2_energy_offset_kj,
+                method="stage2_neq_exp",
+            )
+            if stage2_neq_res.ess_fraction > stage2_res.ess_fraction:
+                stage2_res = stage2_neq_res
         # Note: u1_kj already subtracted energy_offset_kj, and stage1_dG_kj also subtracted
         # energy_offset_kj (i.e. stage1_dG_kj = dG(MM -> U1 - E0_1), stage2_dG_kj = dG(U1 - E0_1 -> U2 - E0_2)),
         # so their sum is identically dG(MM -> U2 - E0_2)!
+        return ReweightingResult(
+            dG_kj=stage1_dG_kj + stage2_res.dG_kj,
+            dG_err_kj=float(np.hypot(stage1_err_kj, stage2_res.dG_err_kj)),
+            ess=stage2_res.ess,
+            ess_fraction=stage2_res.ess_fraction,
+            psis_k=stage2_res.psis_k,
+            delta_u_std=float(np.std(w_fwd)),
+            n_samples=stage2_res.n_samples,
+            energy_offset_kj=stage2_energy_offset_kj,
+            method="neq_crooks_bar_two_stage",
+            delta_u=w_fwd,
+            reverse_delta_u=w_rev,
+        )
+
+    return ReweightingResult(
+        dG_kj=stage1_dG_kj,
+        dG_err_kj=stage1_err_kj,
+        ess=compute_kish_ess(w_fwd),
+        ess_fraction=compute_kish_ess(w_fwd) / float(len(w_fwd)),
+        psis_k=compute_psis_k(w_fwd),
+        delta_u_std=float(np.std(w_fwd)),
+        n_samples=len(w_fwd),
+        energy_offset_kj=energy_offset_kj,
+        method="neq_crooks_bar",
+        delta_u=w_fwd,
+        reverse_delta_u=w_rev,
+    )
+
+
+def run_pooled_neq_endstate_correction(
+    sources: Sequence[
+        tuple[NDArray[np.floating], Optional[NDArray[np.floating]], Optional[Any], Optional[NDArray[np.int32]]]
+    ],
+    mol: Chem.Mol,
+    ff: Any,
+    hyff_model: HyFFEnergyModel,
+    neq_params: NEQSwitchingParams = NEQSwitchingParams(),
+    energy_offset_kj: Optional[float] = None,
+    stage2_model: Optional[HyFFEnergyModel] = None,
+    stage2_energy_offset_kj: Optional[float] = None,
+    n_bootstrap: int = 200,
+) -> ReweightingResult:
+    """Pool Tier 1B NEQ switches across multiple incident-edge trajectories for one ``(ligand, leg)`` node.
+
+    Distributes ``neq_params.n_switches`` evenly across all ``sources`` (each
+    using its own ``host_config`` and ``real_atom_idxs``), then combines all
+    forward/reverse works (and Stage-2 samples) into a single node estimator.
+    """
+    if not sources:
+        raise ValueError("sources must be non-empty")
+    if len(sources) == 1:
+        c0, b0, hc0, r0 = sources[0]
+        return run_neq_endstate_correction(
+            coords_nm=c0,
+            boxes_nm=b0,
+            mol=mol,
+            ff=ff,
+            hyff_model=hyff_model,
+            host_config=hc0,
+            real_atom_idxs=r0,
+            neq_params=neq_params,
+            energy_offset_kj=energy_offset_kj,
+            stage2_model=stage2_model,
+            stage2_energy_offset_kj=stage2_energy_offset_kj,
+            n_bootstrap=n_bootstrap,
+        )
+
+    if energy_offset_kj is None:
+        energy_offset_kj = hyff_model.compute_reference_offset_kj(mol)
+    if stage2_model is not None and stage2_energy_offset_kj is None:
+        stage2_energy_offset_kj = stage2_model.compute_reference_offset_kj(mol)
+
+    n_src = len(sources)
+    base_n, rem = divmod(neq_params.n_switches, n_src)
+    counts = [base_n + (1 if i < rem else 0) for i in range(n_src)]
+
+    bond_idxs = get_mol_bond_indices(mol)
+    lambdas_fwd = make_switching_schedule(neq_params.n_steps, neq_params.schedule)
+    lambdas_rev = lambdas_fwd[::-1].copy()
+    use_gpu = _has_cuda_custom_ops() if neq_params.use_gpu is None else neq_params.use_gpu
+    kT = BOLTZ * float(neq_params.temperature)
+    beta = 1.0 / kT
+
+    if neq_params.bidirectional:
+        eq_ps = neq_params.reverse_eq_steps * neq_params.dt
+        warnings.warn(
+            f"Bidirectional pooled NEQ is initializing reverse switches from forward end-frames after "
+            f"{eq_ps:.2f} ps at lambda_ml=1 rather than an independent lambda_ml=1 equilibrium ensemble. "
+            "Slow conformational barriers may bias BAR and underestimate uncertainty.",
+            UserWarning,
+        )
+
+    all_w_fwd: list[NDArray[np.float64]] = []
+    all_w_rev: list[NDArray[np.float64]] = []
+    all_s2_lig_coords: list[NDArray[np.float64]] = []
+    # Keep per-source (mlmm_sys, eq_full_coords, eq_full_boxes, rng) in case adaptive Stage-2 NEQ is needed
+    s2_neq_contexts: list[tuple[EndpointMLMMSystem, NDArray[np.float64], NDArray[np.float64], np.random.Generator]] = []
+
+    for src_idx, ((coords_nm, boxes_nm, host_config, real_atom_idxs), n_sw) in enumerate(zip(sources, counts)):
+        if n_sw <= 0:
+            continue
+        n_host = 0 if host_config is None else int(len(host_config.masses))
+        start_coords, start_boxes = _select_switch_frames(
+            coords_nm, boxes_nm, n_sw, n_host_atoms=n_host, real_atom_idxs=real_atom_idxs
+        )
+        for i in range(start_coords.shape[0]):
+            start_coords[i, n_host:, :] = unwrap_molecule_coords(
+                start_coords[i, n_host:, :], bond_idxs, None if host_config is None else start_boxes[i]
+            )
+
+        mlmm_sys = build_endpoint_mlmm_system(
+            mol=mol,
+            ff=ff,
+            hyff_model=hyff_model,
+            host_config=host_config,
+            energy_offset_kj=energy_offset_kj,
+            use_hmr=neq_params.use_hmr,
+            num_systems=1,
+        )
+        src_rng = np.random.default_rng(neq_params.seed + 1000 * src_idx)
+        src_params = replace(neq_params, n_switches=n_sw)
+
+        def _run_src_dir(
+            init_x: NDArray[np.float64],
+            init_box: NDArray[np.float64],
+            sched: NDArray[np.float64],
+            sample_interval: Optional[int] = None,
+            sample_start_step: int = 0,
+            _sys: EndpointMLMMSystem = mlmm_sys,
+            _p: NEQSwitchingParams = src_params,
+            _r: np.random.Generator = src_rng,
+        ) -> tuple[
+            NDArray[np.float64],
+            NDArray[np.float64],
+            NDArray[np.float64],
+            Optional[tuple[NDArray[np.float64], NDArray[np.float64]]],
+        ]:
+            if use_gpu:
+                return _run_neq_switches_gpu(
+                    _sys,
+                    init_x,
+                    init_box,
+                    sched,
+                    _p,
+                    _r,
+                    sample_interval=sample_interval,
+                    sample_start_step=sample_start_step,
+                )
+            eval_u0 = _make_jax_potentials_u_and_grad(_sys.ligand_mm_potentials)
+            eval_host = _make_jax_potentials_u_and_grad(_sys.host_potentials) if _sys.host_potentials else None
+
+            def _eval_u1(x_np: NDArray[np.float64], box_np: NDArray[np.float64]) -> tuple[float, NDArray[np.float64]]:
+                du_dx, _, u_val = _sys.hyff_potential.execute_host(
+                    x_np, np.array([1.0], dtype=np.float64), box_np, True, False, True
+                )
+                assert du_dx is not None and u_val is not None
+                return float(u_val), du_dx
+
+            w_out, fc_out, fb_out = run_neq_switches_cpu(
+                eval_u0, _eval_u1, _sys.masses, init_x, init_box, sched, _p, _r, eval_host_and_grad=eval_host
+            )
+            return w_out, fc_out, fb_out, None
+
+        w_f, fc, fb, _ = _run_src_dir(start_coords, start_boxes, lambdas_fwd)
+        all_w_fwd.append(w_f)
+
+        if not neq_params.bidirectional:
+            if stage2_model is not None:
+                all_s2_lig_coords.append(
+                    np.stack(
+                        [
+                            unwrap_molecule_coords(fc[i, n_host:, :], bond_idxs, None if host_config is None else fb[i])
+                            for i in range(fc.shape[0])
+                        ],
+                        axis=0,
+                    )
+                )
+                s2_neq_contexts.append((mlmm_sys, fc, fb, src_rng))
+            continue
+
+        rev_x, rev_box = fc.copy(), fb.copy()
+        eq_samples: Optional[tuple[NDArray[np.float64], NDArray[np.float64]]] = None
+        if neq_params.reverse_eq_steps > 0:
+            const_one = np.ones(neq_params.reverse_eq_steps + 1, dtype=np.float64)
+            sample_every = neq_params.reverse_steps_between_frames if stage2_model is not None else None
+            sample_from = neq_params.reverse_eq_steps // 2
+            _, rev_x, rev_box, eq_samples = _run_src_dir(
+                rev_x, rev_box, const_one, sample_interval=sample_every, sample_start_step=sample_from
+            )
+
+        w_r, _, _, _ = _run_src_dir(rev_x, rev_box, lambdas_rev)
+        all_w_rev.append(w_r)
+
+        if stage2_model is not None:
+            if eq_samples is not None:
+                raw_lig, raw_b = eq_samples
+                all_s2_lig_coords.append(
+                    np.stack(
+                        [
+                            unwrap_molecule_coords(raw_lig[i], bond_idxs, None if host_config is None else raw_b[i])
+                            for i in range(raw_lig.shape[0])
+                        ],
+                        axis=0,
+                    )
+                )
+            else:
+                all_s2_lig_coords.append(
+                    np.stack(
+                        [
+                            unwrap_molecule_coords(
+                                rev_x[i, n_host:, :], bond_idxs, None if host_config is None else rev_box[i]
+                            )
+                            for i in range(rev_x.shape[0])
+                        ],
+                        axis=0,
+                    )
+                )
+            s2_neq_contexts.append((mlmm_sys, rev_x, rev_box, src_rng))
+
+    w_fwd = np.concatenate(all_w_fwd, axis=0)
+
+    def _run_pooled_stage2_neq(s2_model: HyFFEnergyModel, s2_offset: float) -> NDArray[np.float64]:
+        s2_sched = make_switching_schedule(neq_params.stage2_neq_steps, neq_params.schedule)
+        chunks: list[NDArray[np.float64]] = []
+        for mlmm_sys_i, x_i, b_i, rng_i in s2_neq_contexts:
+            if use_gpu:
+                chunks.append(
+                    _run_stage2_neq_switches_gpu(mlmm_sys_i, s2_model, s2_offset, x_i, b_i, s2_sched, neq_params, rng_i)
+                )
+            else:
+                s2_pot = s2_model.make_torch_potential(
+                    num_atoms=mlmm_sys_i.num_atoms,
+                    mol=mlmm_sys_i.mol,
+                    atom_idxs=mlmm_sys_i.ligand_idxs,
+                    energy_offset_kj=s2_offset,
+                    num_systems=1,
+                )
+                eval_host = (
+                    _make_jax_potentials_u_and_grad(mlmm_sys_i.host_potentials) if mlmm_sys_i.host_potentials else None
+                )
+
+                def _eval_ml1(x_np: NDArray[np.float64], box_np: NDArray[np.float64], _sys=mlmm_sys_i):
+                    du_dx, _, u_val = _sys.hyff_potential.execute_host(
+                        x_np, np.array([1.0], dtype=np.float64), box_np, True, False, True
+                    )
+                    assert du_dx is not None and u_val is not None
+                    return float(u_val), du_dx
+
+                def _eval_ml2(x_np: NDArray[np.float64], box_np: NDArray[np.float64], _pot=s2_pot):
+                    du_dx, _, u_val = _pot.execute_host(
+                        x_np, np.array([1.0], dtype=np.float64), box_np, True, False, True
+                    )
+                    assert du_dx is not None and u_val is not None
+                    return float(u_val), du_dx
+
+                w_s2_i, _, _ = run_neq_switches_cpu(
+                    _eval_ml1, _eval_ml2, mlmm_sys_i.masses, x_i, b_i, s2_sched, neq_params, rng_i, eval_host
+                )
+                chunks.append(w_s2_i)
+        return np.concatenate(chunks, axis=0)
+
+    def _s2_needs_neq(s2_res: ReweightingResult) -> bool:
+        if not neq_params.stage2_adaptive_neq:
+            return False
+        k_bad = bool(np.isfinite(s2_res.psis_k) and s2_res.psis_k >= neq_params.stage2_psis_k_threshold)
+        return bool(s2_res.ess < neq_params.stage2_ess_threshold or k_bad)
+
+    if not neq_params.bidirectional:
+        if stage2_model is not None:
+            assert stage2_energy_offset_kj is not None
+            pooled_lig = np.concatenate(all_s2_lig_coords, axis=0)
+            u1_kj = hyff_model.evaluate_batch_kj(pooled_lig, mol, energy_offset_kj=energy_offset_kj)
+            u2_kj = stage2_model.evaluate_batch_kj(pooled_lig, mol, energy_offset_kj=stage2_energy_offset_kj)
+            du_s2 = beta * (u2_kj - u1_kj)
+            res_direct = estimate_direct_reweighting(
+                w_fwd + du_s2,
+                temperature=neq_params.temperature,
+                n_bootstrap=n_bootstrap,
+                seed=neq_params.seed + 1,
+                energy_offset_kj=stage2_energy_offset_kj,
+                method="neq_two_stage_exp",
+            )
+            s2_diag = estimate_direct_reweighting(
+                du_s2,
+                temperature=neq_params.temperature,
+                n_bootstrap=10,
+                seed=neq_params.seed + 11,
+                energy_offset_kj=stage2_energy_offset_kj,
+                method="stage2_exp",
+            )
+            if _s2_needs_neq(s2_diag):
+                w_s2 = _run_pooled_stage2_neq(stage2_model, stage2_energy_offset_kj)
+                res_neq = estimate_direct_reweighting(
+                    w_fwd + w_s2,
+                    temperature=neq_params.temperature,
+                    n_bootstrap=n_bootstrap,
+                    seed=neq_params.seed + 1,
+                    energy_offset_kj=stage2_energy_offset_kj,
+                    method="neq_two_stage_neq_exp",
+                )
+                if res_neq.ess > res_direct.ess:
+                    return res_neq
+            return res_direct
+        return estimate_direct_reweighting(
+            w_fwd,
+            temperature=neq_params.temperature,
+            n_bootstrap=n_bootstrap,
+            seed=neq_params.seed + 1,
+            energy_offset_kj=energy_offset_kj,
+            method="neq_jarzynski_exp",
+        )
+
+    w_rev = np.concatenate(all_w_rev, axis=0)
+    df_bar, df_bar_err = solve_bar_np(w_fwd, w_rev)
+    boot_rng = np.random.default_rng(neq_params.seed + 2)
+    boot_dfs = np.empty(n_bootstrap, dtype=np.float64)
+    for i in range(n_bootstrap):
+        wf_b = w_fwd[boot_rng.integers(0, len(w_fwd), size=len(w_fwd))]
+        wr_b = w_rev[boot_rng.integers(0, len(w_rev), size=len(w_rev))]
+        boot_dfs[i], _ = solve_bar_np(wf_b, wr_b)
+    boot_err = float(np.std(boot_dfs, ddof=1)) if n_bootstrap > 1 else 0.0
+    stage1_dG_kj = df_bar * kT
+    stage1_err_kj = max(df_bar_err if np.isfinite(df_bar_err) else 0.0, boot_err) * kT
+
+    if stage2_model is not None:
+        assert stage2_energy_offset_kj is not None
+        pooled_lig = np.concatenate(all_s2_lig_coords, axis=0)
+        u1_kj = hyff_model.evaluate_batch_kj(pooled_lig, mol, energy_offset_kj=energy_offset_kj)
+        u2_kj = stage2_model.evaluate_batch_kj(pooled_lig, mol, energy_offset_kj=stage2_energy_offset_kj)
+        stage2_res = estimate_direct_reweighting(
+            beta * (u2_kj - u1_kj),
+            temperature=neq_params.temperature,
+            n_bootstrap=n_bootstrap,
+            seed=neq_params.seed + 3,
+            energy_offset_kj=stage2_energy_offset_kj,
+            method="stage2_exp",
+        )
+        if _s2_needs_neq(stage2_res):
+            w_s2 = _run_pooled_stage2_neq(stage2_model, stage2_energy_offset_kj)
+            stage2_neq_res = estimate_direct_reweighting(
+                w_s2,
+                temperature=neq_params.temperature,
+                n_bootstrap=n_bootstrap,
+                seed=neq_params.seed + 4,
+                energy_offset_kj=stage2_energy_offset_kj,
+                method="stage2_neq_exp",
+            )
+            if stage2_neq_res.ess_fraction > stage2_res.ess_fraction:
+                stage2_res = stage2_neq_res
         return ReweightingResult(
             dG_kj=stage1_dG_kj + stage2_res.dG_kj,
             dG_err_kj=float(np.hypot(stage1_err_kj, stage2_res.dG_err_kj)),

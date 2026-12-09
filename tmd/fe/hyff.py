@@ -37,9 +37,10 @@ Supports:
     the classical and mechanical-embedding states.
 """
 
+import contextlib
 import warnings
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
 
 import numpy as np
@@ -93,6 +94,32 @@ def get_mol_bond_indices(mol: Chem.Mol) -> NDArray[np.int32]:
     return np.asarray(bonds, dtype=np.int32)
 
 
+def _compute_bfs_edges(n_atoms: int, bond_idxs: NDArray[np.int32]) -> list[tuple[int, int]]:
+    """Compute a spanning-forest BFS traversal order ``(parent, child)`` for PBC unwrapping."""
+    if bond_idxs.size == 0 or n_atoms <= 1:
+        return []
+    adj: list[list[int]] = [[] for _ in range(n_atoms)]
+    for i, j in bond_idxs:
+        adj[int(i)].append(int(j))
+        adj[int(j)].append(int(i))
+
+    visited = [False] * n_atoms
+    bfs_edges: list[tuple[int, int]] = []
+    for root in range(n_atoms):
+        if visited[root]:
+            continue
+        visited[root] = True
+        q: deque[int] = deque([root])
+        while q:
+            u = q.popleft()
+            for v in adj[u]:
+                if not visited[v]:
+                    visited[v] = True
+                    bfs_edges.append((u, v))
+                    q.append(v)
+    return bfs_edges
+
+
 def unwrap_molecule_coords(
     coords_nm: NDArray[np.floating],
     bond_idxs: NDArray[np.int32],
@@ -127,27 +154,8 @@ def unwrap_molecule_coords(
         if boxes.ndim == 2:
             boxes = np.broadcast_to(boxes[None, :, :], (arr.shape[0], 3, 3))
 
-    n_frames, n_atoms, _ = arr.shape
-    adj: list[list[int]] = [[] for _ in range(n_atoms)]
-    for i, j in bond_idxs:
-        adj[int(i)].append(int(j))
-        adj[int(j)].append(int(i))
-
-    # Precompute BFS traversal order (parent -> child edges) once for all frames
-    visited = [False] * n_atoms
-    bfs_edges: list[tuple[int, int]] = []
-    for root in range(n_atoms):
-        if visited[root]:
-            continue
-        visited[root] = True
-        q: deque[int] = deque([root])
-        while q:
-            u = q.popleft()
-            for v in adj[u]:
-                if not visited[v]:
-                    visited[v] = True
-                    bfs_edges.append((u, v))
-                    q.append(v)
+    n_atoms = arr.shape[1]
+    bfs_edges = _compute_bfs_edges(n_atoms, bond_idxs)
 
     out = arr.copy()
     box_diags = np.diagonal(boxes, axis1=1, axis2=2)  # (B, 3)
@@ -272,10 +280,12 @@ class HyFFBackend:
         device: Optional[str] = None,
         engine: str = "auto",
         dtype: str = "float32",
+        long_range: Optional[str] = None,
     ):
         torch = _import_torch()
         self.model_name = model_name
         self.engine_mode = engine
+        self.long_range = long_range
         self.device = torch.device(device if device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
         self.dtype = getattr(torch, dtype) if isinstance(dtype, str) else dtype
         # HyFF v1.5 compiles per-atom-count graphs with torch.compile(fullgraph=True);
@@ -287,7 +297,10 @@ class HyFFBackend:
                     int(torch._dynamo.config.accumulated_cache_size_limit), 512
                 )
         self._hyff = self._import_hyff()
-        self._model = self._hyff.load(self.model_name, device=str(self.device))
+        load_kwargs: dict[str, Any] = {"device": str(self.device)}
+        if long_range is not None:
+            load_kwargs["long_range"] = long_range
+        self._model = self._hyff.load(self.model_name, **load_kwargs)
         self._nn_model = self._model._potential.model
         self._nn_model.eval()
         self._cutoff = float(self._model.cutoff)
@@ -306,43 +319,103 @@ class HyFFBackend:
             ) from exc
         return hyff
 
+    @staticmethod
+    def _orient_for_cell_list(pos_np: NDArray[np.float32], min_span: float) -> NDArray[np.float32]:
+        """Rotate coordinates so the principal axis aligns with (1, 1, 1) if any axis span < min_span.
+
+        Works around an upstream nvalchemiops cell-list bug where a flat molecule
+        lying near a coordinate plane yields ``floor(cell_len / cutoff) == 0``.
+        Used only to initialize ``create_engine``; runtime ``eval_gpu`` evaluates
+        the true unrotated coordinates.
+        """
+        if pos_np.shape[0] < 2 or float(np.ptp(pos_np, axis=0).min()) >= min_span:
+            return pos_np
+        centered = pos_np.astype(np.float64) - np.mean(pos_np, axis=0, keepdims=True)
+        _, _, vt = np.linalg.svd(centered, full_matrices=True)
+        # Map principal axis (vt[0]) onto (1, 1, 1)/sqrt(3) with an orthonormal right-handed basis
+        u0 = np.array([1.0, 1.0, 1.0], dtype=np.float64) / np.sqrt(3.0)
+        u1 = np.array([1.0, -1.0, 0.0], dtype=np.float64) / np.sqrt(2.0)
+        u2 = np.cross(u0, u1)
+        target_basis = np.stack([u0, u1, u2], axis=1)  # (3, 3)
+        rot = vt.T @ target_basis.T
+        if np.linalg.det(rot) < 0:
+            target_basis[:, 2] *= -1.0
+            rot = vt.T @ target_basis.T
+        rot_pos = (centered @ rot).astype(np.float32)
+        # Ensure every axis exceeds min_span for nvalchemiops cell-list allocation
+        for ax in range(3):
+            span = float(np.ptp(rot_pos[:, ax]))
+            if span < min_span:
+                center_ax = float(np.mean(rot_pos[:, ax]))
+                if span > 1e-3:
+                    rot_pos[:, ax] = center_ax + (rot_pos[:, ax] - center_ax) * (min_span / span)
+                else:
+                    rot_pos[:, ax] = np.linspace(-0.5 * min_span, 0.5 * min_span, rot_pos.shape[0], dtype=np.float32)
+        return rot_pos
+
     def _get_fast_engine(self, pos_ang_single: Any, z_t: Any, total_charge: int, multiplicity: int) -> Any:
         if self._fast_engine_disabled:
             return None
         z_key = tuple(int(v) for v in z_t.detach().cpu().tolist())
         key = (z_key, int(total_charge), int(multiplicity))
-        eng = self._fast_engines.get(key)
-        if eng is None:
-            # Cap cached CUDA-graphed engines to keep VRAM bounded across large RBFE graphs
-            if len(self._fast_engines) >= 4:
-                oldest_key = next(iter(self._fast_engines))
-                old_eng = self._fast_engines.pop(oldest_key)
-                if hasattr(old_eng, "close"):
-                    old_eng.close()
-            pos_np = pos_ang_single.detach().cpu().numpy().astype(np.float32)
-            z_np = np.asarray(z_key, dtype=np.int64)
-            try:
-                eng = self._model.create_engine(pos_np, z_np, cell=None, charge=total_charge, multiplicity=multiplicity)
-            except RuntimeError as exc:
-                # HyFF v1.5 Gen-1 models (presto..largo) cap compiled engines at 2 per process
-                # via CompiledEngineProcessLimitError; fall back cleanly to the GPU eager model.
-                if "compiled engine construction refused" in str(exc).lower() or (
-                    type(exc).__name__ == "CompiledEngineProcessLimitError"
-                ):
-                    warnings.warn(
-                        f"HyFF compiled-engine per-process limit reached for {self.model_name!r}; "
-                        "falling back to eager GPU model evaluation for remaining ligands.",
-                        RuntimeWarning,
-                    )
-                    self._fast_engine_disabled = True
-                    return None
-                raise
-            self._fast_engines[key] = eng
+        if key in self._fast_engines:
+            return self._fast_engines[key]
+        # Cap cached CUDA-graphed engines to keep VRAM bounded across large RBFE graphs
+        if len(self._fast_engines) >= 4:
+            oldest_key = next(iter(self._fast_engines))
+            old_eng = self._fast_engines.pop(oldest_key)
+            if old_eng is not None and hasattr(old_eng, "close"):
+                old_eng.close()
+        pos_np = pos_ang_single.detach().cpu().numpy().astype(np.float32)
+        init_pos = self._orient_for_cell_list(pos_np, float(getattr(self, "_cutoff", 6.0)) + 3.0)
+        z_np = np.asarray(z_key, dtype=np.int64)
+        torch = _import_torch()
+        # Run create_engine on the default CUDA stream with explicit synchronization:
+        # hyff's nvalchemiops/Warp kernels execute on stream 0 and would race with
+        # tensors allocated on TMD's non-default Context CUDA stream.
+        use_def_stream = self.device.type == "cuda"
+        if use_def_stream:
+            torch.cuda.synchronize(self.device)
+        stream_ctx = (
+            torch.cuda.stream(torch.cuda.default_stream(self.device)) if use_def_stream else contextlib.nullcontext()
+        )
+        try:
+            with stream_ctx:
+                eng = self._model.create_engine(
+                    init_pos, z_np, cell=None, charge=total_charge, multiplicity=multiplicity
+                )
+            if use_def_stream:
+                torch.cuda.synchronize(self.device)
+        except IndexError as exc:
+            # Compact molecules whose total diameter < cutoff + skin hit nvalchemiops
+            # cell-list zero-bin IndexError; fall back cleanly to eager GPU evaluation.
+            warnings.warn(
+                f"HyFF fast compiled engine cell-list initialization failed for {self.model_name!r} "
+                f"({exc}); falling back to eager GPU evaluation for this ligand.",
+                RuntimeWarning,
+            )
+            self._fast_engines[key] = None
+            return None
+        except RuntimeError as exc:
+            # HyFF v1.5 Gen-1 models (presto..largo) cap compiled engines at 2 per process
+            # via CompiledEngineProcessLimitError; fall back cleanly to the GPU eager model.
+            if "compiled engine construction refused" in str(exc).lower() or (
+                type(exc).__name__ == "CompiledEngineProcessLimitError"
+            ):
+                warnings.warn(
+                    f"HyFF compiled-engine per-process limit reached for {self.model_name!r}; "
+                    "falling back to eager GPU model evaluation for remaining ligands.",
+                    RuntimeWarning,
+                )
+                self._fast_engine_disabled = True
+                return None
+            raise
+        self._fast_engines[key] = eng
         return eng
 
     def close(self) -> None:
         for eng in self._fast_engines.values():
-            if hasattr(eng, "close"):
+            if eng is not None and hasattr(eng, "close"):
                 eng.close()
         self._fast_engines.clear()
 
@@ -374,12 +447,25 @@ class HyFFBackend:
         ):
             eng = self._get_fast_engine(pos[0], z, total_charge, multiplicity)
             if eng is not None:
-                e_gpu, f_gpu, _ = eng.eval_gpu(pos[0])
-                energies = e_gpu.to(device=positions_angstrom.device, dtype=torch.float64).reshape(1)
-                forces = f_gpu.to(device=positions_angstrom.device, dtype=positions_angstrom.dtype).reshape(
-                    1, n_atoms, 3
-                )
-                return energies, forces
+                try:
+                    cur_stream = torch.cuda.current_stream(self.device)
+                    def_stream = torch.cuda.default_stream(self.device)
+                    if cur_stream != def_stream:
+                        def_stream.wait_stream(cur_stream)
+                        with torch.cuda.stream(def_stream):
+                            e_gpu, f_gpu, _ = eng.eval_gpu(pos[0])
+                        cur_stream.wait_stream(def_stream)
+                    else:
+                        e_gpu, f_gpu, _ = eng.eval_gpu(pos[0])
+                    energies = e_gpu.to(device=positions_angstrom.device, dtype=torch.float64).reshape(1)
+                    forces = f_gpu.to(device=positions_angstrom.device, dtype=positions_angstrom.dtype).reshape(
+                        1, n_atoms, 3
+                    )
+                    return energies, forces
+                except IndexError:
+                    # Fall back to dense eager evaluation if a flat conformer triggers a cell-list
+                    # rebuild with a zero-width axis during MD.
+                    pass
 
         # Batched GPU/CPU path (zero CPU roundtrips for both energy-only and forces)
         flat_pos = pos.reshape(batches * n_atoms, 3)
@@ -441,8 +527,15 @@ class HyFFEnergyModel:
         device: Optional[str] = None,
         engine: str = "auto",
         dtype: str = "float32",
+        long_range: Optional[str] = None,
     ) -> "HyFFEnergyModel":
-        backend = HyFFBackend(model_name=model_name, device=device, engine=engine, dtype=dtype)
+        backend = HyFFBackend(
+            model_name=model_name,
+            device=device,
+            engine=engine,
+            dtype=dtype,
+            long_range=long_range,
+        )
         return cls(backend=backend, name=f"hyff:{model_name}", device=device)
 
     @classmethod
@@ -521,6 +614,8 @@ class HyFFEnergyModel:
         num_systems: int = 1,
         total_charge: Optional[int] = None,
         multiplicity: Optional[int] = None,
+        unwrap_pbc: bool = False,
+        step_observer_holder: Optional[dict[str, Any]] = None,
     ) -> TorchPotential:
         """Construct a :class:`TorchPotential` implementing ``params[0] * (U_HyFF(x_lig) - E_offset)``.
 
@@ -529,6 +624,13 @@ class HyFFEnergyModel:
           * ``u      = lambda_ml * (U_HyFF(x_lig) - energy_offset_kj)``
           * ``du_dx  = lambda_ml * (-forces_kj_per_nm)``
           * ``du_dp  = [sum_b (U_HyFF(x_lig_b) - energy_offset_kj)]``
+
+        If ``unwrap_pbc=True``, checks covalent bond lengths against the orthorhombic
+        box on each call and unwraps across periodic boundaries before evaluating HyFF
+        (preserving exact gradients since integer box shifts have identity Jacobian).
+        If ``step_observer_holder`` is supplied and contains a ``"callback"`` callable,
+        ``_force_fn`` invokes ``callback(u_shifted, x_nm_unwrapped)`` so NEQ switching
+        can accumulate exact protocol work without a duplicate HyFF evaluation.
         """
         torch = _import_torch()
         z_np, q, mult = get_mol_electronic_state(mol, total_charge=total_charge, multiplicity=multiplicity)
@@ -537,12 +639,34 @@ class HyFFEnergyModel:
         if atom_idxs is None and num_atoms != len(z_np):
             raise ValueError(f"num_atoms={num_atoms} != len(mol)={len(z_np)}")
 
+        bfs_edges = _compute_bfs_edges(len(z_np), get_mol_bond_indices(mol)) if unwrap_pbc else []
         z_cache: dict[Any, Any] = {}
+        bfs_cache: dict[Any, tuple[Any, Any]] = {}
 
         def _get_z(device: Any) -> Any:
             if device not in z_cache:
                 z_cache[device] = torch.as_tensor(z_np, dtype=torch.long, device=device)
             return z_cache[device]
+
+        def _maybe_unwrap_pbc(x_nm: Any, box_nm: Any) -> Any:
+            if not bfs_edges or box_nm is None:
+                return x_nm
+            dev = x_nm.device
+            if dev not in bfs_cache:
+                parents = torch.tensor([e[0] for e in bfs_edges], dtype=torch.long, device=dev)
+                children = torch.tensor([e[1] for e in bfs_edges], dtype=torch.long, device=dev)
+                bfs_cache[dev] = (parents, children)
+            parents_t, children_t = bfs_cache[dev]
+            box_diag = torch.diagonal(box_nm.to(dtype=x_nm.dtype), dim1=-2, dim2=-1)  # (B, 3)
+            # Fast single-kernel check: skip cloning/loop when all bonds are intact (normal MD case)
+            deltas = x_nm[:, children_t, :] - x_nm[:, parents_t, :]
+            if not bool((torch.abs(deltas) > 0.5 * box_diag[:, None, :]).any().item()):
+                return x_nm
+            x_out = x_nm.clone()
+            for p_idx, c_idx in bfs_edges:
+                d = x_out[:, c_idx, :] - x_out[:, p_idx, :]
+                x_out[:, c_idx, :] = x_out[:, c_idx, :] - torch.round(d / box_diag) * box_diag
+            return x_out
 
         def _scale_from_params(params: Optional[Any], x: Any) -> Any:
             batches = int(x.shape[0])
@@ -582,21 +706,27 @@ class HyFFEnergyModel:
 
         def _energy_fn(x_nm: Any, params: Optional[Any], box_nm: Any) -> Any:
             scale = _scale_from_params(params, x_nm)
-            pos_ang = x_nm * NM_TO_ANGSTROM
-            z_t = _get_z(x_nm.device)
+            x_eval = _maybe_unwrap_pbc(x_nm, box_nm)
+            pos_ang = x_eval * NM_TO_ANGSTROM
+            z_t = _get_z(x_eval.device)
             e_ev = _BackendEnergyFn.apply(pos_ang, z_t)
             u_shifted = e_ev * EV_TO_KJ_MOL - float(energy_offset_kj)
             return scale * u_shifted
 
         def _force_fn(x_nm: Any, params: Optional[Any], box_nm: Any) -> tuple[Any, Any]:
             scale = _scale_from_params(params, x_nm)
-            pos_ang = x_nm * NM_TO_ANGSTROM
-            z_t = _get_z(x_nm.device)
+            x_eval = _maybe_unwrap_pbc(x_nm, box_nm)
+            pos_ang = x_eval * NM_TO_ANGSTROM
+            z_t = _get_z(x_eval.device)
             e_ev, forces_ev_ang = self.backend.energy_and_forces_ev(
                 pos_ang, z_t, total_charge=q, multiplicity=mult, compute_forces=True
             )
             assert forces_ev_ang is not None
             u_shifted = e_ev.to(dtype=torch.float64) * EV_TO_KJ_MOL - float(energy_offset_kj)
+            if step_observer_holder is not None:
+                obs = step_observer_holder.get("callback")
+                if obs is not None:
+                    obs(u_shifted, x_eval)
             du_dx_kj_nm = (-forces_ev_ang.to(dtype=x_nm.dtype)) * EV_PER_ANGSTROM_TO_KJ_MOL_PER_NM
             return scale * u_shifted, scale.to(dtype=x_nm.dtype).reshape(-1, 1, 1) * du_dx_kj_nm
 
@@ -659,6 +789,7 @@ class EndpointMLMMSystem:
     bond_idxs_for_unwrapping: NDArray[np.int32]
     ligand_only_mm_potentials: list[BoundPotential]
     ligand_only_hyff_potential: TorchPotential
+    hyff_step_observer: dict[str, Any] = field(default_factory=dict)
 
     def get_potentials_at_lambda(self, lam_ml: float) -> list[BoundPotential]:
         """Return full system ``BoundPotential`` list at ML coupling ``lam_ml in [0, 1]``."""
@@ -727,8 +858,9 @@ def build_endpoint_mlmm_system(
     hyff_model: HyFFEnergyModel,
     host_config: Optional[Any] = None,
     energy_offset_kj: Optional[float] = None,
-    use_hmr: bool = False,
+    use_hmr: bool = True,
     num_systems: int = 1,
+    include_chiral_restraints: bool = True,
 ) -> EndpointMLMMSystem:
     """Build a dummy-atom-free mechanical-embedding ML/MM endpoint system.
 
@@ -747,13 +879,27 @@ def build_endpoint_mlmm_system(
         Constant energy offset subtracted from HyFF energies. If ``None``,
         calibrated automatically on ``mol``'s reference conformer.
     use_hmr:
-        Whether to apply Hydrogen Mass Repartitioning (default ``False`` for 1 fs NEQ).
+        Whether to apply Hydrogen Mass Repartitioning (default ``True``; masses
+        cancel identically in classical configurational free energies while
+        reducing X-H shadow-work discretization error by 3-4x).
     num_systems:
         Number of batched replicas (default ``1``).
+    include_chiral_restraints:
+        Whether to include ``ChiralAtomRestraint`` (matching
+        ``SingleTopology.setup_intermediate_state``; ``ChiralBondRestraint`` is
+        intentionally disabled in production TMD RBFE) as a lambda-independent
+        stereochemical guard.
     """
+    from tmd.constants import DEFAULT_CHIRAL_ATOM_RESTRAINT_K, DEFAULT_CHIRAL_BOND_RESTRAINT_K
     from tmd.fe import model_utils, topology
     from tmd.fe.utils import get_mol_masses
-    from tmd.potentials import FlatBottomRestraint, HarmonicAngle, HarmonicBond, PeriodicTorsion
+    from tmd.potentials import (
+        ChiralAtomRestraint,
+        FlatBottomRestraint,
+        HarmonicAngle,
+        HarmonicBond,
+        PeriodicTorsion,
+    )
 
     if energy_offset_kj is None:
         energy_offset_kj = hyff_model.compute_reference_offset_kj(mol)
@@ -761,8 +907,10 @@ def build_endpoint_mlmm_system(
     n_lig = mol.GetNumAtoms()
     lig_masses = np.asarray(get_mol_masses(mol), dtype=np.float64)
     bond_idxs = get_mol_bond_indices(mol)
+    top = topology.BaseTopology(mol, ff)
 
     if host_config is None:
+        n_host = 0
         num_atoms = n_lig
         ligand_idxs = np.arange(n_lig, dtype=np.int32)
         host_potentials: list[BoundPotential] = []
@@ -777,7 +925,6 @@ def build_endpoint_mlmm_system(
 
         # Build host-only bonded + host-host/host-guest nonbonded (with all guest-guest excluded)
         hs = host_config.host_system
-        top = topology.BaseTopology(mol, ff)
         hgt = topology.HostGuestTopology(hs.get_U_fns(), top, host_config.num_water_atoms, ff, host_config.omm_topology)
         ff_params = ff.get_params()
         nb_params, nb_pot = hgt.parameterize_nonbonded(
@@ -820,12 +967,29 @@ def build_endpoint_mlmm_system(
                 lig_masses = np.asarray(model_utils.apply_hmr(lig_masses, bond_idxs), dtype=np.float64)
         masses = np.concatenate([host_masses, lig_masses])
 
+    if include_chiral_restraints and mol.GetNumConformers() > 0:
+        # Match SingleTopology.setup_intermediate_state: include ChiralAtomRestraint only
+        # (ChiralBondRestraint is intentionally disabled in production TMD RBFE).
+        chiral_atom_bp, _ = top.setup_chiral_restraints(
+            DEFAULT_CHIRAL_ATOM_RESTRAINT_K, DEFAULT_CHIRAL_BOND_RESTRAINT_K
+        )
+        ca_idxs = np.asarray(chiral_atom_bp.potential.idxs, dtype=np.int32)
+        if ca_idxs.size > 0:
+            host_potentials.append(
+                ChiralAtomRestraint(num_atoms, ca_idxs + n_host).bind(
+                    np.asarray(chiral_atom_bp.params, dtype=np.float64)
+                )
+            )
+
+    step_observer_holder: dict[str, Any] = {}
     hyff_pot = hyff_model.make_torch_potential(
         num_atoms=num_atoms,
         mol=mol,
         atom_idxs=ligand_idxs,
         energy_offset_kj=energy_offset_kj,
         num_systems=num_systems,
+        unwrap_pbc=(host_config is not None),
+        step_observer_holder=step_observer_holder,
     )
     ligand_only_mm_potentials = (
         ligand_mm_potentials
@@ -853,4 +1017,5 @@ def build_endpoint_mlmm_system(
         bond_idxs_for_unwrapping=bond_idxs,
         ligand_only_mm_potentials=ligand_only_mm_potentials,
         ligand_only_hyff_potential=ligand_only_hyff_pot,
+        hyff_step_observer=step_observer_holder,
     )
